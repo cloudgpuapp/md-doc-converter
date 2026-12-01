@@ -33,7 +33,7 @@ from md_doc_converter.markdown.syntax import (
     markdown_prose_lines,
     transform_outside_code,
 )
-from md_doc_converter.media_types import IMAGE_TYPES
+from md_doc_converter.media_types import IMAGE_TYPES, MEDIA_TYPE
 
 # Text transforms return the text; target transforms edit a parsed MarkdownDocument. Each takes
 # the file's *source_path*, None when unknown, and a Counter of its own, *stats*, of its changes.
@@ -476,6 +476,7 @@ def _where(source_path: str | None, line: int | None = None) -> str:
 
 
 _UNRESOLVED = "unresolved cross-file link"
+_SKIPPED = "page or folder skipped"
 
 # The transforms, in the order they run: on each file's text, then on its parsed document.
 TEXT_TRANSFORMS = [
@@ -547,6 +548,12 @@ def print_stats(stats: dict[str, Counter[str]]) -> None:
         active().detail(f"prepared the Markdown ({', '.join(changes)})")
 
 
+def _identity(path: Path) -> tuple[int, int]:
+    """The device and inode of the file that *path* leads to."""
+    info = path.stat()
+    return info.st_dev, info.st_ino
+
+
 def collect_directory(
     root: Path,
     stats: dict[str, Counter[str]],
@@ -580,6 +587,34 @@ def collect_directory(
             _leave_out(file_path)
             return True
         return False
+
+    # A folder from elsewhere could otherwise copy any file, such as an SSH key, into the HTML.
+    # Folders are compared as files, since macOS finds a folder whatever the case typed.
+    input_folder = _identity(root)
+    # Each folder read, by its real path, with the path that it was read by.
+    read_folders: dict[Path, Path] = {root.resolve(): root}
+
+    def _inside(path: Path) -> bool:
+        """Whether *path*, wherever its links lead, is in the input folder; if not, say so."""
+        real = path.resolve()
+        if any(_identity(folder) == input_folder for folder in (real, *real.parents)):
+            return True
+        active().warning(f"skipping {shown(path)}, which is outside {shown(root)}", kind=_SKIPPED)
+        return False
+
+    def _first_reading(folder: Path) -> bool:
+        """Whether *folder* is in the input folder and not read yet; if not, say so."""
+        if not _inside(folder):
+            return False
+        real = folder.resolve()
+        if real in read_folders:
+            active().warning(
+                f"skipping {shown(folder)}, the same folder as {shown(read_folders[real])}",
+                kind=_SKIPPED,
+            )
+            return False
+        read_folders[real] = folder
+        return True
 
     def _ordered_entries(directory: Path) -> list[str]:
         """Return directory entries ordered by .order file if present."""
@@ -645,12 +680,16 @@ def collect_directory(
             if full_path.is_dir():
                 sibling_md = directory / f"{entry}.md"
                 sub_title: _CollectedMarkdown | None = None
-                if sibling_md.is_file() and not _is_ignored(sibling_md):
+                if sibling_md.is_file() and not _is_ignored(sibling_md) and _inside(sibling_md):
                     sub_title = _read_md(sibling_md)
-                parts.extend(_collect(full_path, sub_title))
+                if _first_reading(full_path):
+                    parts.extend(_collect(full_path, sub_title))
+                elif sub_title is not None:
+                    # A skipped folder's title page is still a page.
+                    parts.append(sub_title)
             elif full_path.is_file() and entry.lower().endswith(".md"):
                 stem = entry.removesuffix(".md") if entry.lower().endswith(".md") else entry
-                if (directory / stem).is_dir():
+                if (directory / stem).is_dir() or not _inside(full_path):
                     continue
                 if title_content is None and not (explicit_order and parts):
                     title_content = _read_md(full_path)
@@ -663,10 +702,15 @@ def collect_directory(
         all_parts.extend(parts)
         return all_parts
 
-    # Top-level: check for sibling .md to use as title page
+    # The input folder's title page is beside it, so outside it.
     sibling_md = root.parent / f"{root.name}.md"
     title_content: _CollectedMarkdown | None = None
-    if root.name and sibling_md.is_file() and not _is_ignored(sibling_md):
+    if (
+        root.name
+        and sibling_md.is_file()
+        and not _is_ignored(sibling_md)
+        and (not sibling_md.is_symlink() or _inside(sibling_md))
+    ):
         title_content = _read_md(sibling_md)
 
     collected = _collect(root, title_content)
@@ -958,6 +1002,8 @@ class ImageEmbedder:
                 data, kind = download(address)
             except DownloadError as error:
                 return self._left(target, str(error))
+            if not MEDIA_TYPE.fullmatch(kind):
+                return self._left(target, "the server sent no valid media type")
             if not kind.startswith("image/"):
                 return self._left(target, f"the server sent {kind}, not an image")
             self._downloads[address] = self._data_uri(kind, data)

@@ -79,6 +79,10 @@ them. Without `.order`, entries are sorted by name, except that the first
 Markdown file leads when the folder has no title page. Entries whose names
 begin with `.` are skipped.
 
+Symbolic links are followed only to pages and folders inside the folder. A
+link that leads outside it, or to a folder already read, is skipped with a
+warning.
+
 When the folder is inside a Git work tree, Git-ignored files are skipped,
 unless Git ignores the folder itself, as it might a scratch folder of local
 documents: every file in it is ignored. `--no-respect-gitignore` includes
@@ -158,6 +162,10 @@ flowchart LR
 Diagrams are shown at 75% of their natural size, and no wider than the page. A
 diagram that Mermaid cannot draw stops the render with Mermaid's message and
 the diagram's position, such as `Mermaid diagram 2 of 3 (flowchart LR)`.
+
+Mermaid draws diagrams without the network, even with `--download-images`: an
+image that a diagram shows by URL is not shown, and an image shape whose image
+is a URL stops the render.
 
 A diagram's alt text, which screen readers read and the PDF keeps, is its
 accessible title and description, given with `accTitle` and `accDescr`; or else

@@ -8,6 +8,10 @@
 --
 -- MD_DOC_CONVERTER_MMDC names mermaid-cli's script, which MD_DOC_CONVERTER_NODE, Node.js, runs,
 -- and MD_DOC_CONVERTER_MERMAID_CONFIG an optional Mermaid configuration file.
+-- MD_DOC_CONVERTER_PUPPETEER_CONFIG names the launch options of mermaid-cli's browser. The
+-- browser's proxy, a closed port for loopback addresses too, fails every request that mermaid-cli
+-- does not answer itself. A diagram from elsewhere could otherwise tell its author when and where
+-- it was rendered, or reach addresses inside the network.
 
 local IMAGE_CLASS = "mermaid-diagram"
 -- In Markdown input, mmdc ends a diagram at a line of three backticks or colons.
@@ -74,13 +78,18 @@ local function mmdc_command()
   return { node = node, script = mmdc }
 end
 
--- Run mmdc; return whether it succeeded and what it wrote to stderr.
+-- Run mmdc; return whether it succeeded and what it wrote to standard error.
 local function run(mmdc, input, output, extra)
   local arguments = { mmdc.script, "--input", input, "--output", output, "--quiet" }
   local config = os.getenv("MD_DOC_CONVERTER_MERMAID_CONFIG") or ""
   if config ~= "" then
     arguments[#arguments + 1] = "--configFile"
     arguments[#arguments + 1] = config
+  end
+  local browser = os.getenv("MD_DOC_CONVERTER_PUPPETEER_CONFIG") or ""
+  if browser ~= "" then
+    arguments[#arguments + 1] = "--puppeteerConfigFile"
+    arguments[#arguments + 1] = browser
   end
   for _, value in ipairs(extra or {}) do
     arguments[#arguments + 1] = value
