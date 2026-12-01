@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -10,6 +11,7 @@ import shutil
 import stat
 import sys
 import tarfile
+import tempfile
 import urllib.error
 import zipfile
 from collections.abc import Callable
@@ -46,6 +48,7 @@ from tests.support.fake_tools import (
     write_executable,
     write_packages,
 )
+from tests.support.web_server import WebServer
 
 # The root of the file system that holds the current folder: / or a drive such as C:\.
 ROOT = Path(Path.cwd().anchor)
@@ -558,6 +561,27 @@ def test_a_browser_install_that_installs_nothing_fails(
     assert not tools.stamp.exists()
 
 
+def refuse(*args: object, **kwargs: object) -> None:
+    """Fail as writing to a read-only folder does."""
+    raise PermissionError(errno.EACCES, "Permission denied")
+
+
+@pytest.mark.parametrize(
+    "write", [pytest.param("mkdir", id="folder"), pytest.param("write_text", id="stamp")]
+)
+def test_npm_packages_that_cannot_be_written_are_reported(
+    write: str, fakes: FakeTools, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Setup cannot create the packages' folder, or write the stamp that records them in it.
+    npm = str(fakes.write() / "npm")
+    tools = Toolchain(tmp_path / "home")
+    monkeypatch.setattr(Path, write, refuse)
+    with pytest.raises(install.SetupError) as caught:
+        install.install_packages(tools, npm, force=False)
+    assert str(caught.value) == f"cannot write to {tools.node_dir}: [Errno 13] Permission denied"
+    assert not packages_current(tools)
+
+
 def test_the_pinned_archive_installs_only_its_verified_executable(
     release: Release, downloads: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -629,6 +653,31 @@ def test_a_pandoc_that_cannot_be_replaced_is_reported(
     assert not tools.pandoc.exists()
 
 
+@pytest.mark.parametrize(
+    ("owner", "function"),
+    [pytest.param(Path, "mkdir", id="folder"), pytest.param(tempfile, "mkdtemp", id="in-folder")],
+)
+@pytest.mark.usefixtures("fakes", "on_supported_platform")
+def test_setup_reports_a_toolchain_folder_that_it_cannot_write(
+    owner: object,
+    function: str,
+    release: Release,
+    downloads: Path,
+    home: Toolchain,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Setup cannot create Pandoc's folder, as in a read-only MD_DOC_CONVERTER_HOME, or a folder
+    # in it, as when another user installed it.
+    monkeypatch.setattr(install, "PANDOC", release(install.PANDOC))
+    monkeypatch.setattr(owner, function, refuse)
+    assert install.main(["--no-render", "--downloads", str(downloads)]) == 1
+    assert capsys.readouterr().err == (
+        f"md-doc-converter setup: cannot write to {home.bin_dir}: [Errno 13] Permission denied\n"
+    )
+    assert not home.pandoc.exists()
+
+
 def test_checksum_mismatch_installs_nothing(
     release: Release, downloads: Path, tmp_path: Path
 ) -> None:
@@ -658,6 +707,19 @@ def test_download_failure_suggests_a_downloads_folder(
     tools = Toolchain(tmp_path / "home")
     with pytest.raises(install.SetupError, match="--downloads FOLDER"):
         install.install_executable(tools, install.PANDOC, force=False)
+    assert not tools.pandoc.exists()
+
+
+def test_a_download_cut_off_suggests_a_downloads_folder(web: WebServer, tmp_path: Path) -> None:
+    # The answer's chunks stop before the archive ends, as when a proxy drops the connection.
+    archive = replace(install.PANDOC, url=f"{web.url}/{install.PANDOC.file}")
+    web.raw[f"/{archive.file}"] = (
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n400\r\n" + b"x" * 10
+    )
+    tools = Toolchain(tmp_path / "home")
+    cannot_download = rf"^cannot download {re.escape(archive.url)}: .+--downloads FOLDER`$"
+    with pytest.raises(install.SetupError, match=cannot_download):
+        install.install_executable(tools, archive, force=False)
     assert not tools.pandoc.exists()
 
 

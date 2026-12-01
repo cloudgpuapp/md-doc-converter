@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import os
 import platform
 import shutil
@@ -114,10 +115,13 @@ def install_packages(tools: Toolchain, npm: str, *, force: bool) -> bool:
             return False
         install_browser(tools, environment)
         return True
-    tools.node_dir.mkdir(parents=True, exist_ok=True)
-    tools.stamp.unlink(missing_ok=True)
-    for name in MANIFESTS:
-        shutil.copyfile(MANIFEST_DIR / name, tools.node_dir / name)
+    try:
+        tools.node_dir.mkdir(parents=True, exist_ok=True)
+        tools.stamp.unlink(missing_ok=True)
+        for name in MANIFESTS:
+            shutil.copyfile(MANIFEST_DIR / name, tools.node_dir / name)
+    except OSError as error:
+        raise SetupError(f"cannot write to {tools.node_dir}: {error}") from error
     print(f"npm packages: installing into {tools.node_modules}", flush=True)
     # No package needs its install scripts; Puppeteer's would download browsers that
     # rendering does not use. Nor are the optional packages used: ZenUML's canvas, for one,
@@ -129,7 +133,10 @@ def install_packages(tools: Toolchain, npm: str, *, force: bool) -> bool:
     except (OSError, subprocess.CalledProcessError) as error:
         raise SetupError(f"npm ci failed: {error}") from error
     install_browser(tools, environment)
-    write_stamp(tools)
+    try:
+        write_stamp(tools)
+    except OSError as error:
+        raise SetupError(f"cannot write to {tools.node_dir}: {error}") from error
     return True
 
 
@@ -165,7 +172,9 @@ def _download(archive: Archive, destination: Path) -> None:
             destination.open("wb") as output,
         ):
             shutil.copyfileobj(response, output)
-    except OSError as error:  # Includes URLError and timeouts.
+    except (OSError, http.client.HTTPException) as error:
+        # OSError includes URLError and timeouts; HTTPException, an answer that is not valid HTTP
+        # or that stops before its last chunk.
         raise SetupError(
             f"cannot download {archive.url}: {error}. Download {archive.file} another way, put "
             "it in a folder and run `md-doc-converter setup --downloads FOLDER`"
@@ -217,9 +226,13 @@ def install_executable(
     if installed_version(target) == archive.version and not force:
         print(f"{label}: up to date at {target}")
         return False
-    tools.bin_dir.mkdir(parents=True, exist_ok=True)
     local = downloads / archive.file if downloads is not None else None
-    with tempfile.TemporaryDirectory(prefix=f".{archive.executable}-", dir=tools.bin_dir) as work:
+    try:
+        tools.bin_dir.mkdir(parents=True, exist_ok=True)
+        temporary = tempfile.TemporaryDirectory(prefix=f".{archive.executable}-", dir=tools.bin_dir)
+    except OSError as error:
+        raise SetupError(f"cannot write to {tools.bin_dir}: {error}") from error
+    with temporary as work:
         bundle = Path(work) / archive.file
         if local is not None and local.is_file():
             print(f"{label}: using {local}")
