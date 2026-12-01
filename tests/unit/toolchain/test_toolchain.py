@@ -433,9 +433,8 @@ def test_the_toolchain_is_on_path_once_whatever_its_separators_and_on_windows_it
     entries = [folder + os.sep, folder.upper(), "other"]
     environment = {"MD_DOC_CONVERTER_HOME": str(tools.root), "PATH": os.pathsep.join(entries)}
     prefer_installed_tools(environment)
-    # Only on Windows does os.path.normcase ignore case. Elsewhere the upper-case spelling
-    # stays, even on macOS, whose file system usually ignores case too, so that PATH can name
-    # the toolchain twice there; the first entry wins.
+    # Outside Windows the upper-case spelling stays, even on macOS, whose file system usually
+    # ignores case; the first entry wins.
     others = ["other"] if os.name == "nt" else [folder.upper(), "other"]
     assert environment["PATH"].split(os.pathsep) == [folder, *others]
 
@@ -576,7 +575,6 @@ def refuse(*args: object, **kwargs: object) -> None:
 def test_npm_packages_that_cannot_be_written_are_reported(
     write: str, fakes: FakeTools, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Setup cannot create the packages' folder, or write the stamp that records them in it.
     npm = str(fakes.write() / "npm")
     tools = Toolchain(tmp_path / "home")
     monkeypatch.setattr(Path, write, refuse)
@@ -671,8 +669,6 @@ def test_setup_reports_a_toolchain_folder_that_it_cannot_write(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    # Setup cannot create Pandoc's folder, as in a read-only MD_DOC_CONVERTER_HOME, or a folder
-    # in it, as when another user installed it.
     monkeypatch.setattr(install, "PANDOC", release(install.PANDOC))
     monkeypatch.setattr(owner, function, refuse)
     assert install.main(["--no-render", "--downloads", str(downloads)]) == 1
@@ -715,7 +711,7 @@ def test_download_failure_suggests_a_downloads_folder(
 
 
 def test_a_download_cut_off_suggests_a_downloads_folder(web: WebServer, tmp_path: Path) -> None:
-    # The answer's chunks stop before the archive ends, as when a proxy drops the connection.
+    # The answer's chunks stop before the archive ends.
     archive = replace(install.PANDOC, url=f"{web.url}/{install.PANDOC.file}")
     web.raw[f"/{archive.file}"] = (
         b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n400\r\n" + b"x" * 10
