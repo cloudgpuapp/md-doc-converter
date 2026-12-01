@@ -95,7 +95,8 @@ tell how each part works.
   users: what they produce, and the options and messages that need more than a
   line. `--help` is the reference for every option: a guide names an option only
   where it explains it, and lists none. This file covers the layout, the
-  conventions and the workflows for changing the code.
+  conventions and the workflows for changing the code, and `AGENTS.md` points
+  coding agents to it.
 - Change the README or a guide when what users see or do changes. How a module
   works belongs in its docstrings, why a setting has its value in a comment
   beside it, and why something changed in the commit message. A policy that
@@ -104,6 +105,11 @@ tell how each part works.
 - Say each thing in one place, and link to it from the others. Name a version
   only where readers need it; `tests/unit/test_docs.py` checks the versions,
   limits, commands and options that the docs name against the code.
+- Say only what readers need. A guide says what a command does and what to do
+  about its messages. It leaves out how the code works, and the rare cases that
+  a message explains when they happen. A docstring says what its code does, and
+  a comment why, where the code does not show it. Neither repeats the code.
+  Keep each sentence to one fact.
 - The README is also the package's page on PyPI, where a link relative to the
   repository leads nowhere, so it links to another file by its address on
   GitHub, under `https://github.com/patrick-5546/md-doc-converter/blob/main/`;
