@@ -68,6 +68,7 @@ from tests.support.docx import (
     write_docx,
 )
 from tests.support.fake_tools import write_executable
+from tests.support.packages import damage
 
 COMMAND = [sys.executable, "-m", "md_doc_converter", "docx-to-md"]
 # Word document relationships: (identifier, type, target, target mode).
@@ -3961,6 +3962,39 @@ def test_a_damaged_package_is_refused_with_the_reason(source: Path) -> None:
         _pipeline.convert_docx(source)
 
 
+def test_a_part_whose_lzma_data_is_damaged_is_refused_with_its_name(source: Path) -> None:
+    write_docx(source, [paragraph("Text")])
+    damage(source, "word/document.xml", zipfile.ZIP_LZMA)
+    with pytest.raises(
+        _models.PackageError, match=r"^Cannot read DOCX package .+: word/document\.xml: .+$"
+    ):
+        _pipeline.convert_docx(source)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        pytest.param("D:/image.png", id="drive"),
+        pytest.param("image.png:hidden", id="stream"),
+        pytest.param("NUL", id="device"),
+        pytest.param("con.png", id="device-with-extension"),
+        pytest.param("image.png.", id="trailing-dot"),
+    ],
+)
+def test_a_part_name_that_windows_would_write_elsewhere_is_refused(source: Path, name: str) -> None:
+    write_docx(
+        source,
+        [image()],
+        relations=(("image", "image", f"media/{name}", "Internal"),),
+        media={name: PNG},
+    )
+    with pytest.raises(
+        _models.PackageError, match=rf"^Unsafe DOCX package member: 'word/media/{name}'$"
+    ):
+        _pipeline.convert_docx(source)
+    assert not source.with_suffix(".md").exists()
+
+
 def test_the_main_document_part_is_found_through_the_package_relationships(
     source: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -3991,11 +4025,65 @@ def test_a_package_that_expands_too_far_is_rejected_before_it_is_read(
     expanded = sum(entry.file_size for entry in zipfile.ZipFile(source).infolist())
     monkeypatch.setattr(packages, "MAX_EXPANDED_SIZE", expanded - 1)
     read = mock.Mock(side_effect=AssertionError("a package member was read"))
-    monkeypatch.setattr(zipfile.ZipFile, "read", read)
+    monkeypatch.setattr(zipfile.ZipFile, "open", read)
     with pytest.raises(_models.PackageError, match=r"^DOCX package expands to .* MiB, more than"):
         _pipeline.convert_docx(source)
     read.assert_not_called()
     assert not source.with_suffix(".md").exists()
+
+
+def write_nested(source: Path, depth: int) -> None:
+    """Write a Word document whose text is *depth* elements deep, in a run that smart tags
+    wrap. The XML is written as text, since ElementTree writes elements recursively."""
+    write_docx(source, [paragraph("Deep")])
+    with zipfile.ZipFile(source) as archive:
+        parts = {entry.filename: archive.read(entry) for entry in archive.infolist()}
+    # The document, its body and the paragraph hold the tags, and the run holds the text.
+    tags = depth - 5
+    parts["word/document.xml"] = (
+        parts["word/document.xml"]
+        .replace(b"<w:r>", b'<w:smartTag w:element="place">' * tags + b"<w:r>")
+        .replace(b"</w:r>", b"</w:r>" + b"</w:smartTag>" * tags)
+    )
+    with zipfile.ZipFile(source, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, data in parts.items():
+            archive.writestr(name, data)
+
+
+@pytest.mark.parametrize(
+    "depth",
+    [pytest.param(_ooxml.MAX_DEPTH + 1, id="over-the-limit"), pytest.param(5_000, id="far-over")],
+)
+def test_a_document_nested_too_deeply_to_convert_is_refused(source: Path, depth: int) -> None:
+    write_nested(source, depth)
+    with pytest.raises(
+        _models.PackageError,
+        match=rf"^Cannot read DOCX package .+: word/document\.xml nests elements more than "
+        rf"{_ooxml.MAX_DEPTH} deep$",
+    ):
+        _pipeline.convert_docx(source)
+
+
+def test_a_document_nested_as_deeply_as_the_limit_allows_converts(source: Path) -> None:
+    write_nested(source, _ooxml.MAX_DEPTH)
+    _pipeline.convert_docx(source)
+    assert source.with_suffix(".md").read_text(encoding="utf-8") == "Deep\n"
+
+
+def test_numbering_nested_too_deeply_to_read_is_reported(convert: Converter) -> None:
+    # A list that takes its levels from a list style makes the conversion write the part again.
+    numbering = numbering_xml("bullet", 1, style_link="Bullets").replace(
+        b"</w:numbering>", b"<w:x>" * 5_000 + b"</w:x>" * 5_000 + b"</w:numbering>"
+    )
+    _result, report, _warnings = convert.reported(
+        [numbered("Alpha", number="2")],
+        styles=(word_style("Bullets", "numbering", number="1"),),
+        extras={"word/numbering.xml": numbering},
+    )
+    assert report.records["lists"].failure == (
+        "Cannot read Word numbering: word/numbering.xml nests elements more than "
+        f"{_ooxml.MAX_DEPTH} deep"
+    )
 
 
 def test_word_editing_protection_and_classification_metadata_remain_in_bundle(
