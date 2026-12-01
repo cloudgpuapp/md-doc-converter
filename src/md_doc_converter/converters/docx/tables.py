@@ -1,4 +1,5 @@
-"""Recover Word table geometry and emit faithful Markdown or structural HTML."""
+"""Word tables: prepare them for Pandoc to read whole, and write each as a pipe table or
+minimal HTML."""
 
 from __future__ import annotations
 
@@ -207,8 +208,7 @@ def pad_first_body_rows(root: ET.Element) -> int:
     """Pad each table's first body row with empty cells to the table width; return how many.
 
     Pandoc takes a table's columns from its first body row and drops the cells beyond them
-    in every row, header rows included. Pad after alignment: the Word rows docx-to-md
-    expects keep their own cells, and repair_source_table drops Pandoc's empty padding.
+    in every row, header rows included.
     """
     padded = 0
     for table in root.iter(WORD + "tbl"):

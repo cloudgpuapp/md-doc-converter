@@ -81,13 +81,12 @@ tell how each part works.
   why.
 - **Pull requests:** every change reaches `main` through a pull request, which
   is squash-merged, so its title becomes the commit's subject and is written as
-  one. A ruleset on `main` requires every CI check to pass and every
-  conversation to be resolved before merging, and refuses force pushes and
-  deleting the branch; a repository admin may merge a pull request whose checks
-  have not passed, but nobody can push to `main` directly. A release's notes
-  list the pull requests merged since the last release, by title, so a change
-  made outside one would be missing from them; label each pull request for what
-  it changes for users, as [Releasing](#releasing) describes.
+  one. A release's notes list the pull requests by title; label each for what
+  it changes for users, as [Releasing](#releasing) describes. A ruleset on
+  `main` refuses direct pushes, force pushes and deleting the branch, and
+  requires every CI check to pass and every conversation to be resolved before
+  merging; a repository admin may merge a pull request whose checks have not
+  passed.
 
 ## Documentation
 
@@ -98,7 +97,10 @@ tell how each part works.
   where it explains it, and lists none. This file covers the layout, the
   conventions and the workflows for changing the code.
 - Change the README or a guide when what users see or do changes. How a module
-  works belongs in its docstrings, and why it changed in the commit message.
+  works belongs in its docstrings, why a setting has its value in a comment
+  beside it, and why something changed in the commit message. A policy that
+  several files carry out, such as the week-long release age, is explained in
+  this file, and their comments point to it.
 - Say each thing in one place, and link to it from the others. Name a version
   only where readers need it; `tests/unit/test_docs.py` checks the versions,
   limits, commands and options that the docs name against the code.
@@ -130,7 +132,9 @@ make test-render  # render suite; installs the toolchain first
 `uv run`, which each task uses, creates or updates `.venv` from `uv.lock` first,
 so every checker is a locked development dependency. Their settings are in
 `pyproject.toml`; `.editorconfig` gives editors the indentation and line
-endings.
+endings. To try the command as users get it, install the checkout with
+`uv tool install .`, which replaces an installed md-doc-converter, and run it
+outside the checkout.
 
 On macOS, the tasks stop at once under its own make, GNU make 3.81, which is
 too old. Install a newer one with `brew install make`, which names it `gmake`;
@@ -144,16 +148,18 @@ without running them.
 
 ### Package mirrors
 
-`uv.lock` records PyPI's URLs. Given a mirror's index, with `--default-index`,
-`UV_DEFAULT_INDEX` or a `uv.toml`, uv's project commands, such as `uv run` and
-`uv lock`, lock again through the mirror and write its URLs into `uv.lock`,
-which other machines and the CI cannot use. So never set a mirror machine-wide,
-and do not commit a lock that names one; uv cannot yet download through a mirror
-while it keeps PyPI's URLs
-([astral-sh/uv#6349](https://github.com/astral-sh/uv/issues/6349)).
+`uv.lock` records PyPI's URLs. Given a mirror as its index, with
+`--default-index`, `UV_DEFAULT_INDEX` or a `uv.toml`, uv's project commands,
+such as `uv run` and `uv lock`, lock again through the mirror and write its URLs
+into `uv.lock`, which other machines and the CI cannot use. So never set a
+mirror as the index machine-wide, and do not commit a lock that names one.
+uv 0.13.10 and newer can use a mirror as a
+[proxy index](https://docs.astral.sh/uv/concepts/indexes/#proxy-indexes)
+instead, a preview feature that keeps PyPI's URLs, but only for a mirror whose
+file addresses match PyPI's after a prefix.
 
-On a network that allows only a mirror, `uv run`, and every task that uses it,
-therefore fails as it syncs `.venv`. Install the locked packages through the
+Otherwise, on a network that allows only a mirror, `uv run`, and every task that
+uses it, fails as it syncs `.venv`. Install the locked packages through the
 mirror instead, with the lock's hashes, and again whenever `uv.lock` changes;
 `uv run` then finds `.venv` in sync:
 
@@ -212,9 +218,9 @@ order, and `-p no:randomly` turns it off. Properties of the escaping that keeps
 text literal, such as table cells, CSV rows, link titles and page header text,
 are [Hypothesis](https://hypothesis.readthedocs.io/) tests, which read the
 generated text back through Pandoc's GFM reader and the renderer's. They run 50
-examples each; `HYPOTHESIS_PROFILE=thorough` runs 1,000. Every Markdown page
-that the Word conversion tests publish is also checked with rumdl, against the
-rules in `tests/support/converted.rumdl.toml`.
+examples each; `HYPOTHESIS_PROFILE=thorough` runs 1,000. The Word conversions
+that `tests/integration/test_docx_workflow.py` runs in-process also check their
+Markdown with rumdl, against the rules in `tests/support/converted.rumdl.toml`.
 
 `make coverage` measures the core suite's line and branch coverage, including
 the command-line processes that tests start, and lists the lines it misses. No
@@ -224,9 +230,11 @@ minimum is enforced; use it to find untested code.
 
 Dependabot (`.github/dependabot.yml`) proposes weekly updates for the Python
 packages, the bundled npm manifests and the workflow's actions, in one pull
-request per ecosystem; major Python and npm updates come separately. Most
-compromised releases are found and pulled within days, so every update takes
-only releases at least a week old: Dependabot waits a week, `exclude-newer` in
+request per ecosystem; major Python and npm updates come separately.
+
+Every update takes only releases at least a week old. Most compromised releases
+are found and pulled within days, and a mirror that holds new releases for a
+week then has every locked release. Dependabot waits a week, `exclude-newer` in
 `pyproject.toml` sets the limit for uv, and `min-release-age` in the `.npmrc`
 beside the npm manifests sets it for npm 11.10 or newer. A minimum version in
 `pyproject.toml` or `package.json` must be a week old too, or locking fails. To
@@ -234,14 +242,15 @@ update by hand:
 
 - **Python:** edit `pyproject.toml`, then run `uv lock`.
 - **npm packages:** edit `src/md_doc_converter/toolchain/package.json`, then run
-  `make lock-npm`; the next `setup` reinstalls the packages. Keep the override
-  that gives every package the math filter's KaTeX, so that Mermaid draws math
-  as KaTeX's stylesheet expects, and keep a package that rendering needs but
-  that is optional elsewhere, such as Mermaid's tidy-tree layout, a direct
-  dependency, since `setup` installs no optional packages; tests check both, and
-  that every package resolves from `registry.npmjs.org`. When a package needs a
-  newer Node.js, raise `NODE_MINIMUM` in `toolchain/environment.py`, which
-  `setup` and `doctor` check.
+  `make lock-npm`; the next `setup` reinstalls the packages. When a package
+  needs a newer Node.js, raise `NODE_MINIMUM` in `toolchain/environment.py`,
+  which `setup` and `doctor` check. Tests check that every package resolves
+  from `registry.npmjs.org`, and that the manifest keeps:
+  - the override that gives every package the math filter's KaTeX, so that
+    Mermaid draws math as KaTeX's stylesheet expects;
+  - a direct dependency on each package that rendering needs but that is
+    optional elsewhere, such as Mermaid's tidy-tree layout, since `setup`
+    installs no optional packages.
 - **Pandoc:** update `PANDOC_VERSION` in `toolchain/environment.py` and the
   checksums in `PANDOC_ARCHIVES` in `toolchain/install.py`, one for each
   platform's release archive, which
@@ -276,8 +285,7 @@ jobs:
   Chocolatey;
 - `build`: on Linux, builds the wheel and sdist, checks their contents and
   keeps them as the run's `dist` artifact, which a release publishes; the wheel
-  is the same on every system. It restores no cache, so nothing that another
-  run wrote can reach a release;
+  is the same on every system;
 - `install`: on Linux, macOS and Windows, installs that wheel with
   `uv tool install`, without a checkout, and runs the installed command.
 
@@ -288,21 +296,6 @@ job runs its checks with bash on all of them.
 The ruleset on `main` requires each job's check by its name, such as "Lint and
 core tests (Linux)", so renaming, adding or removing a job also changes the
 ruleset's required checks, in the repository's settings.
-
-## Building
-
-`make build` writes the wheel and sdist to `dist/` with
-`uv build --no-sources`, as the `build` job does: `--no-sources` builds the
-package as other build front ends would, without uv's `tool.uv.sources`. The
-wheel contains only the `md_doc_converter` package with its assets, PDF printer
-and npm manifests, and its metadata the license. To try the command as users
-get it, install a build, or the checkout itself with `uv tool install .`, which
-replaces an installed md-doc-converter, and run it outside the checkout:
-
-```sh
-uv tool install dist/md_doc_converter-*.whl
-md-doc-converter --version
-```
 
 ## Releasing
 
@@ -315,32 +308,26 @@ with the same files. Pushing a tag `vX.Y.Z` starts
    `main`;
 2. runs the CI workflow on the tagged commit;
 3. uploads the `build` job's files to PyPI from the `pypi` environment, by
-   trusted publishing, which needs no API token, with attestations that tie
-   each file to the run;
-4. makes the GitHub release, with the same files, and notes that say how to
-   install or upgrade to it and list the pull requests merged since the last
-   release.
+   trusted publishing, with attestations that tie each file to the run;
+4. makes the GitHub release, with notes that say how to install it and list the
+   pull requests merged since the last release.
 
 The notes list each pull request under a heading for its label, as
-`.github/release.yml` sets: Breaking changes for `breaking-change`, New
-features for `enhancement`, Bug fixes for `bug`, Renderer updates for
-`renderer`, and Other changes for the rest. They leave out a pull request
-labeled `ignore-for-release`, for a change that users never see. Dependabot
-labels its own, as `.github/dependabot.yml` sets: `renderer` for the npm
-packages, which change what `setup` installs, and `ignore-for-release` for the
-Python packages and the actions, which only development and the CI use; take
-that label off an update that does change what users see.
+`.github/release.yml` sets: `breaking-change`, `enhancement`, `bug`, `renderer`,
+or none, for other changes. They leave out a pull request labeled
+`ignore-for-release`, for a change that users never see. Dependabot labels its
+own, as `.github/dependabot.yml` sets; take `ignore-for-release` off one that
+changes what users see.
 
 To release:
 
-1. Raise the version with `uv version --bump major`, `minor` or `patch`, which
-   changes `pyproject.toml` and `uv.lock`, and merge the change into `main`.
-   As semantic versioning asks, raise `major` if a pull request since the last
-   release is labeled `breaking-change`, such as one that changes or removes a
-   command, an option or what a command writes; otherwise `minor` if one is
-   labeled `enhancement`; otherwise `patch`.
+1. Raise the version with `uv version --bump major`, `minor` or `patch`, and
+   merge the change into `main`: `major` after a pull request labeled
+   `breaking-change`, such as one that changes or removes a command, an option
+   or what a command writes; otherwise `minor` after one labeled `enhancement`;
+   otherwise `patch`.
 
-2. Tag the merged commit and push the tag, which releases it once the CI jobs
+2. Tag the merged commit and push the tag; the release runs once the CI jobs
    pass:
 
    ```sh
@@ -352,25 +339,18 @@ To release:
 
 3. Edit the release's notes, if they need it.
 
-Only `pyproject.toml`, and `uv.lock` from it, has the version: the `version` in
-the bundled `package.json` is unused, and changing the npm manifests makes
+The bundled `package.json`'s `version` is unused: changing it would only make
 `setup` reinstall the npm packages and the browser.
 
-A version is published once. PyPI never takes a file name again, even after the
-file is deleted, and the repository's releases are immutable: once a release is
-published, its tag and files cannot change, though its notes can. To withdraw a
-broken release, yank it on PyPI and release a new version.
-`gh release verify v1.2.3` checks a release against GitHub's attestation of it.
-If a release's run fails, re-run its failed jobs: a job that succeeded, such as
-the upload to PyPI, does not run again.
+A version is published once: PyPI never takes a file name again, and the
+repository's releases are immutable, so a release's tag and files cannot
+change, though its notes can. To withdraw a broken release, yank it on PyPI
+and release a new version. If a release's run fails, re-run its failed jobs; a
+job that succeeded, such as the upload to PyPI, does not run again.
+`gh release verify v1.2.3` checks a release against GitHub's attestation.
 
-Releasing depends on three settings, made once:
-
-- PyPI's trusted publisher for md-doc-converter: owner `patrick-5546`,
-  repository `md-doc-converter`, workflow `release.yml`, environment `pypi`;
-- the repository's `pypi` environment, which only `v*` tags may deploy to;
-- immutable releases, in the repository's settings.
-
-Once anyone else can push to the repository, also add required reviewers to the
-`pypi` environment, so that a maintainer approves each upload: whoever can push
-can change the release workflow.
+Releasing depends on settings made once: PyPI's trusted publisher, for the
+workflow `release.yml` and the environment `pypi`; that environment, which only
+`v*` tags may deploy to; and immutable releases. Once anyone else can push to
+the repository, add required reviewers to the environment, since whoever can
+push can change the release workflow.

@@ -3,9 +3,9 @@ docs/excel-and-csv.md describes.
 
 openpyxl reads the workbook read-only with data_only=True, so a formula's cell holds the value
 that Excel saved with it, and only the cells that the workbook stores are read, less those that
-hold nothing. Each cell is written as Excel shows it, in a column wide enough for it; the
-worksheet's cells become the rows that csv.writer writes, so that excel-to-md's page is the one
-that csv-to-md writes from excel-to-csv's file; markdown/tables.py writes it.
+hold nothing. A worksheet's cells become the rows that csv.writer writes, so that excel-to-md's
+table is the one that csv-to-md writes from excel-to-csv's file; markdown/tables.py writes the
+page.
 """
 
 import argparse
@@ -66,8 +66,8 @@ class Worksheet(NamedTuple):
 
 
 def _general(value: Decimal) -> str:
-    """*value* as Excel's General format shows it: as written when it fits in 11 characters,
-    rounded to fit when it has decimals, and otherwise as a number like 1.23457E+11."""
+    """*value* as Excel's General format shows it: rounded to fit in 11 characters, or as a
+    number like 1.23457E+11 when it does not fit or is nonzero and nearer zero than 0.0001."""
     if not value:
         return "0"
     sign, number = ("-" if value < 0 else ""), abs(value)
@@ -255,11 +255,9 @@ def worksheets(excel_path: str) -> list[Worksheet]:
 
 
 def _file_name(title: str, used: set[str]) -> str:
-    """A file name for the worksheet *title* that Windows and Azure DevOps wikis accept, without
-    the spaces and dots around it, with - for each space in it, as wikis name a page, and _ for
-    each character they do not allow, and that is not in *used*, ignoring case: a second Notes is
-    Notes-2. A name that Windows keeps for a device, such as CON, gets _ after it, before any
-    dot. The name is added to *used*."""
+    """A file name for the worksheet *title*, as docs/excel-and-csv.md describes, without the
+    whitespace and dots around it and not in *used*, ignoring case; it is added to *used*. A
+    device name that Windows reserves, such as CON, gets _ after it, before any dot."""
     name = re.sub(r"^[\s.]+|[\s.]+$", "", _UNSAFE.sub("_", title))
     name = re.sub(r"\s", "-", name) or "Sheet"
     stem, dot, rest = name.partition(".")

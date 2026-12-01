@@ -12,6 +12,8 @@ and PDF.
   diagrams, KaTeX math, GitHub-style tables and code, heading bookmarks, page
   numbers and optional header and footer text. The HTML is self-contained.
 
+Everything runs on your computer, and nothing is uploaded.
+
 ## Requirements
 
 - Linux x86_64, macOS arm64 (Apple silicon) or Windows x86_64.
@@ -47,8 +49,7 @@ work too when they run Python 3.15. On a network that allows only a package
 mirror, see [Package mirrors](#package-mirrors).
 
 Install Node.js for rendering, and optionally LibreOffice and Poppler, from your
-distribution's packages; [nvm](https://github.com/nvm-sh/nvm) also installs
-Node.js without root. On macOS, install them with
+distribution's packages. On macOS, install them with
 [Homebrew](https://brew.sh/):
 
 ```sh
@@ -96,15 +97,11 @@ and never changes its input.
 is described in:
 
 - [Word conversion](https://github.com/patrick-5546/md-doc-converter/blob/main/docs/word-conversion.md),
-  for `docx-to-md`: what the Markdown holds, the report, and converting again;
+  for `docx-to-md`;
 - [Excel and CSV conversion](https://github.com/patrick-5546/md-doc-converter/blob/main/docs/excel-and-csv.md),
-  for `excel-to-md`, `excel-to-csv` and `csv-to-md`: how worksheets and CSV
-  files become pages, and what makes clean output;
+  for `excel-to-md`, `excel-to-csv` and `csv-to-md`;
 - [Rendering](https://github.com/patrick-5546/md-doc-converter/blob/main/docs/rendering.md),
-  for `md-to-html` and `md-to-pdf`: output names, folder input, how Markdown is
-  read, images from elsewhere, Mermaid diagrams, math, the page header and
-  footer, the document language, extra stylesheets, the PDF time limit and
-  table styling;
+  for `md-to-html` and `md-to-pdf`;
 - [Installation](#installation) and [Toolchain](#toolchain), for `setup` and
   `doctor`.
 
@@ -131,7 +128,7 @@ Command-line options override these environment variables.
 
 | Variable | Purpose |
 | --- | --- |
-| `MD_DOC_CONVERTER_HOME` | Toolchain directory (default `~/.local/share/md-doc-converter`, or `%LOCALAPPDATA%\md-doc-converter` on Windows) |
+| `MD_DOC_CONVERTER_HOME` | Toolchain directory; [Toolchain](#toolchain) gives its default |
 | `MD_DOC_CONVERTER_HEADER` | Default `--header` text |
 | `MD_DOC_CONVERTER_FOOTER` | Default `--footer` text |
 | `MD_DOC_CONVERTER_LANG` | Default `--lang` language tag (`en`) |
@@ -150,8 +147,8 @@ Windows `%LOCALAPPDATA%\md-doc-converter`:
   the lockfile bundled with md-doc-converter, installed without their install
   scripts or optional packages, which none needs;
 - `puppeteer/`, for rendering: chrome-headless-shell, the build of headless
-  Chrome that the locked Puppeteer pins, which Mermaid and the PDF printer
-  share.
+  Chrome that the locked Puppeteer pins and downloads from Google's Chrome for
+  Testing, which Mermaid and the PDF printer share.
 
 md-doc-converter looks in the toolchain's `bin/` first, so it uses this Pandoc
 even when another one is installed. Without it, md-doc-converter uses the
@@ -178,16 +175,6 @@ the archive's checksum:
 md-doc-converter setup --downloads ~/downloads
 ```
 
-## Network access
-
-Only `setup` downloads software: Pandoc from GitHub, npm packages from your npm
-registry, and chrome-headless-shell through Puppeteer from Google's Chrome for
-Testing downloads. Conversion and rendering run locally and upload nothing.
-Rendering downloads only the files that your `--extra-css` stylesheet names by
-URL and, with `--download-images`, the images that a document shows by URL. It
-is safe for documents from elsewhere; see
-[Images and documents from elsewhere](https://github.com/patrick-5546/md-doc-converter/blob/main/docs/rendering.md#images-and-documents-from-elsewhere).
-
 ## Package mirrors
 
 On a network that allows only a package mirror, such as an organization's proxy
@@ -207,10 +194,10 @@ of PyPI and npm, point each package manager at it:
   npm config set registry https://mirror.example/npm/
   ```
 
-A mirror that holds new releases for a week still has every package: the
+A mirror that holds new releases for a week still has every package. The
 bundled npm lockfile names only releases at least a week old, and
 `uv tool install` takes the newest md-doc-converter and openpyxl, its one
-Python dependency, that the mirror has; a new md-doc-converter release reaches
+Python dependency, that the mirror has. A new md-doc-converter release reaches
 the mirror a week after PyPI. For a checkout, see
 [Package mirrors](https://github.com/patrick-5546/md-doc-converter/blob/main/docs/development.md#package-mirrors)
 in the development guide.
@@ -223,9 +210,6 @@ in the development guide.
   needs on your distribution. On hosts that restrict unprivileged user
   namespaces, such as Ubuntu 23.10 and later, Chrome's sandbox needs that
   restriction lifted (`kernel.apparmor_restrict_unprivileged_userns=0`).
-- If a large PDF times out, raise `--pdf-timeout`, or set it to `0`.
-- On Windows, a PDF that is open in a viewer cannot be replaced: close it and
-  render again. The previous PDF is left unchanged.
 - On Windows, a link or image target in Markdown names a local file by its
   path, relative or absolute, with slashes: `../images/chart.png` or
   `/C:/docs/images/chart.png`, as a `file:///C:/docs/images/chart.png` URL
@@ -233,6 +217,5 @@ in the development guide.
 
 ## Development
 
-See [Development](https://github.com/patrick-5546/md-doc-converter/blob/main/docs/development.md)
-for the layout, the uv and make workflow, the test suites, continuous
-integration and releasing.
+To work on md-doc-converter, see the
+[development guide](https://github.com/patrick-5546/md-doc-converter/blob/main/docs/development.md).

@@ -84,7 +84,7 @@ def plain_arrows(blocks: list[JSONValue], report: TransformReport) -> None:
 
 
 def unwrap_containers(blocks: list[JSONValue]) -> None:
-    """Keep the content of the figures, divs and spans that Markdown cannot hold.
+    """Keep the content of the figures, divs, spans and small caps that Markdown cannot hold.
 
     A figure becomes its picture and then its caption, each a paragraph. A highlight is written
     <mark>, as in a table cell. A chart or diagram, which has no picture, goes; the
@@ -442,14 +442,12 @@ def _write_as_html(blocks: list[JSONValue], convert: set[int]) -> None:
 
 
 def html_emphasis(blocks: list[JSONValue]) -> None:
-    """Write as HTML the emphasis whose Markdown delimiters would not read as such.
+    """Write as HTML, <strong>, <em> or <del>, the emphasis whose delimiters would not read as
+    such, as in "**Note:**next"; Pandoc writes them regardless.
 
-    Markdown reads ** as bold only beside certain characters: "**Note:**next" shows its
-    asterisks, because a closing ** after punctuation must be followed by a space or more
-    punctuation. Pandoc writes the delimiters regardless; such bold is written <strong>, as
-    italic is <em> and strikethrough <del>. GitHub and newer CommonMark differ on which
-    symbols count as punctuation, so both must read the delimiters; how delimiters that meet
-    are matched, verify_emphasis checks. Tables write their own.
+    syntax.emphasis_delimits checks the characters around them by GitHub's rules and newer
+    CommonMark's, which must both hold; verify_emphasis checks delimiters that meet. Tables
+    write their own.
     """
     convert: set[int] = set()
     # Each list of inlines, the characters around it, and the delimiters open around it.
