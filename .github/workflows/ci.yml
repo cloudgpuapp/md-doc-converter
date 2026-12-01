@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  # The release workflow runs these checks on the tagged commit, and publishes the build job's
+  # files.
+  workflow_call:
 
 permissions:
   contents: read
@@ -22,9 +25,17 @@ jobs:
     name: Lint and core tests (${{ matrix.os }})
     strategy:
       fail-fast: false
+      # Each job's name gives its system's family, which stays the same when the runner changes;
+      # a job's name cannot read runner.os.
       matrix:
-        os: [ubuntu-26.04, macos-26, windows-2025]
-    runs-on: ${{ matrix.os }}
+        include:
+          - os: Linux
+            runner: ubuntu-26.04
+          - os: macOS
+            runner: macos-26
+          - os: Windows
+            runner: windows-2025
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -56,8 +67,8 @@ jobs:
         # Installs the pinned Pandoc first (setup --no-render), unless it is cached.
         run: make test
 
-  render:
-    name: Rendering tests
+  render-linux:
+    name: Rendering tests (Linux)
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     env:
@@ -167,27 +178,24 @@ jobs:
         # Runs setup first, which installs whatever the cache did not restore.
         run: make test-render
 
-  package:
-    name: Build and install check (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-26.04, macos-26, windows-2025]
-    runs-on: ${{ matrix.os }}
+  build:
+    name: Package build
+    # The wheel is pure Python, the same on every system, so one build is what each install job
+    # installs.
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
-    defaults:
-      run:
-        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          # A release publishes this job's files, so it restores no cache that another run wrote.
+          enable-cache: false
       - name: Build
-        run: uv build
-      - name: Check the wheel contents
-        # The wheel is the same on every system.
-        if: runner.os == 'Linux'
+        # As other build front ends would, without uv's tool.uv.sources.
+        run: uv build --no-sources
+      - name: Check the wheel and sdist contents
         run: |
           python3 -m zipfile -l dist/*.whl > wheel-contents.txt
           for file in \
@@ -202,11 +210,50 @@ jobs:
               md_doc_converter/toolchain/package-lock.json; do
             grep -q "^$file " wheel-contents.txt || { echo "missing from wheel: $file"; exit 1; }
           done
+          grep -qE '^md_doc_converter-[^/]+\.dist-info/licenses/LICENSE ' wheel-contents.txt ||
+            { echo "missing from wheel: LICENSE"; exit 1; }
           if grep -vE '^(File Name|md_doc_converter/|md_doc_converter-[^/]+\.dist-info/)' wheel-contents.txt; then
             echo "unexpected files in wheel"
             exit 1
           fi
-      - name: Install the wheel and run it outside the checkout
+          tar -tzf dist/*.tar.gz | grep -qE '^md_doc_converter-[^/]+/LICENSE$' ||
+            { echo "missing from sdist: LICENSE"; exit 1; }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  install:
+    name: Package install (${{ matrix.os }})
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: Linux
+            runner: ubuntu-26.04
+          - os: macOS
+            runner: macos-26
+          - os: Windows
+            runner: windows-2025
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    # No checkout: the installed command runs without the source tree.
+    steps:
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          # Without a checkout, there are no files to key a cache on.
+          enable-cache: false
+          ignore-empty-workdir: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+      - name: Install the wheel and run it
         env:
           UV_TOOL_DIR: ${{ runner.temp }}/tools
           UV_TOOL_BIN_DIR: ${{ runner.temp }}/bin

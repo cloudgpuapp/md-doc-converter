@@ -93,6 +93,11 @@ tell how each part works.
 - Say each thing in one place, and link to it from the others. Name a version
   only where readers need it; `tests/unit/test_docs.py` checks the versions,
   limits, commands and options that the docs name against the code.
+- The README is also the package's page on PyPI, where a link relative to the
+  repository leads nowhere, so it links to another file by its address on
+  GitHub, under `https://github.com/patrick-5546/md-doc-converter/blob/main/`;
+  `tests/unit/test_docs.py` checks that the file and the heading it names
+  exist. The guides link to each other and to the README relatively.
 
 ## Environment
 
@@ -245,7 +250,8 @@ package alone:
 
 ## Continuous integration
 
-`.github/workflows/ci.yml` runs on pushes to `main` and on pull requests; a
+`.github/workflows/ci.yml` runs on pushes to `main` and on pull requests, and
+for each release on the tagged commit (see [Releasing](#releasing)); a
 newer push to a pull request cancels its run in progress. Actions are pinned by
 commit SHA, checkouts keep no credentials, and each job has a time limit. The
 jobs:
@@ -253,27 +259,90 @@ jobs:
 - `lint-and-core`: on Linux, macOS and Windows, lint, then the core suite, with
   the pinned Pandoc cached, GNU make from Homebrew on macOS and make from
   Chocolatey on Windows;
-- `render`: installs Node.js, LibreOffice and Poppler, runs `setup` (cached)
-  and the render suite;
+- `render-linux`: on Linux, installs Node.js, LibreOffice and Poppler, runs
+  `setup` (cached) and the render suite;
 - `render-macos`: the same on macOS, with GNU make, LibreOffice and Poppler from
   Homebrew;
 - `render-windows`: the same on Windows, with make, LibreOffice and Poppler from
   Chocolatey;
-- `package`: on Linux, macOS and Windows, builds the wheel and sdist, checks the
-  wheel's contents, installs it with `uv tool install` and runs the installed
-  command.
+- `build`: on Linux, builds the wheel and sdist, checks their contents and
+  keeps them as the run's `dist` artifact, which a release publishes; the wheel
+  is the same on every system. It restores no cache, so nothing that another
+  run wrote can reach a release;
+- `install`: on Linux, macOS and Windows, installs that wheel with
+  `uv tool install`, without a checkout, and runs the installed command.
 
 The lint and test jobs run the same make tasks on every system, in each runner's
-default shell: bash on Linux and macOS, and PowerShell on Windows. The `package`
+default shell: bash on Linux and macOS, and PowerShell on Windows. The `install`
 job runs its checks with bash on all of them.
 
 ## Building
 
-`make build` (or `uv build`) writes the wheel and sdist to `dist/`. The
+`make build` writes the wheel and sdist to `dist/` with
+`uv build --no-sources`, as the `build` job does: `--no-sources` builds the
+package as other build front ends would, without uv's `tool.uv.sources`. The
 wheel contains only the `md_doc_converter` package with its assets, PDF printer
-and npm manifests. Check an installed build outside the checkout:
+and npm manifests, and its metadata the license. To try the command as users
+get it, install a build, or the checkout itself with `uv tool install .`, which
+replaces an installed md-doc-converter, and run it outside the checkout:
 
 ```sh
 uv tool install dist/md_doc_converter-*.whl
 md-doc-converter --version
 ```
+
+## Releasing
+
+A release publishes the package to
+[PyPI](https://pypi.org/project/md-doc-converter/) and makes a GitHub release
+with the same files. Pushing a tag `vX.Y.Z` starts
+`.github/workflows/release.yml`, which:
+
+1. checks that the tag names the version in `pyproject.toml`, on a commit of
+   `main`;
+2. runs the CI workflow on the tagged commit;
+3. uploads the `build` job's files to PyPI from the `pypi` environment, by
+   trusted publishing, which needs no API token, with attestations that tie
+   each file to the run;
+4. makes the GitHub release, with the same files and notes listing the pull
+   requests merged since the last release.
+
+To release:
+
+1. Raise the version with `uv version --bump patch`, `minor` or `major`, which
+   changes `pyproject.toml` and `uv.lock`, and merge the change into `main`.
+
+2. Tag the merged commit and push the tag, which releases it once the CI jobs
+   pass:
+
+   ```sh
+   git switch main
+   git pull
+   git tag -a v1.2.3 -m "md-doc-converter 1.2.3"
+   git push origin v1.2.3
+   ```
+
+3. Edit the release's notes, if they need it.
+
+Only `pyproject.toml`, and `uv.lock` from it, has the version: the `version` in
+the bundled `package.json` is unused, and changing the npm manifests makes
+`setup` reinstall the npm packages and the browser.
+
+A version is published once. PyPI never takes a file name again, even after the
+file is deleted, and the repository's releases are immutable: once a release is
+published, its tag and files cannot change, though its notes can. To withdraw a
+broken release, yank it on PyPI and release a new version.
+`gh release verify v1.2.3` checks a release against GitHub's attestation of it.
+If a release's run fails, re-run its failed jobs: a job that succeeded, such as
+the upload to PyPI, does not run again.
+
+Releasing depends on three settings, made once:
+
+- PyPI's trusted publisher for md-doc-converter: owner `patrick-5546`,
+  repository `md-doc-converter`, workflow `release.yml`, environment `pypi`;
+- the repository's `pypi` environment, which only `v*` tags may deploy to;
+- immutable releases, in the repository's settings.
+
+Once anyone else can push to the repository, also add required reviewers to the
+`pypi` environment, so that a maintainer approves each upload: whoever can push
+can change the release workflow.
