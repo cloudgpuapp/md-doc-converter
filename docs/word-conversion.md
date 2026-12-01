@@ -180,8 +180,10 @@ bookmark, and the figure's alt text is its caption's title.
   searchable (reported).
 - With LibreOffice before 7.4, a drawing keeps the whole page around it
   (reported).
-- An SVG image that contains a script is replaced by the PNG copy that Word
-  keeps with it (reported).
+- An SVG image that could run a script is replaced by the PNG copy that Word
+  keeps with it, or left out if it has none (reported).
+- A picture whose file is not an image, such as a web page, is left out
+  (reported).
 
 ### Spaces and symbols
 

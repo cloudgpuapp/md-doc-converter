@@ -14,7 +14,9 @@ from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextvars import copy_context
 from pathlib import Path, PurePosixPath
+from typing import override
 from xml.etree import ElementTree as ET
+from xml.parsers import expat
 
 from md_doc_converter import executables
 from md_doc_converter.converters.docx import ooxml as _ooxml
@@ -35,7 +37,48 @@ WEB_IMAGE_SUFFIXES = frozenset({".png", ".svg", ".jpg", ".jpeg", ".gif", ".webp"
 VECTOR_SUFFIXES = frozenset({".emf", ".wmf"})
 
 
-IMAGE_SUFFIXES = WEB_IMAGE_SUFFIXES | VECTOR_SUFFIXES
+# The kinds of image that Word keeps pictures in, as Office's list of image parts and Apache
+# POI name them. None of them holds a script. A file of another kind, such as a web page, could
+# run one where it is opened.
+IMAGE_SUFFIXES = (
+    WEB_IMAGE_SUFFIXES
+    | VECTOR_SUFFIXES
+    | {".tif", ".tiff", ".pict", ".pct", ".wdp", ".jxr", ".emz", ".wmz", ".pcz"}
+    | {".jp2", ".ico", ".pcx", ".xbm", ".dib", ".wpg"}
+)
+
+
+# How the files of those kinds that browsers do not show start, where they all start alike. A
+# server that knows no type for such a name, as Apache knows none for .pcz, sends the file
+# without one. A browser then reads it by its first bytes.
+_TIFF = re.compile(rb"II[*+]\x00|MM\x00[*+]")
+_JPEG_XR = re.compile(rb"II\xbc")
+_GZIP = re.compile(rb"\x1f\x8b")
+_SIGNATURES = {
+    ".tif": _TIFF,
+    ".tiff": _TIFF,
+    ".wdp": _JPEG_XR,
+    ".jxr": _JPEG_XR,
+    ".emz": _GZIP,
+    ".wmz": _GZIP,
+    ".pcz": _GZIP,
+    ".jp2": re.compile(rb"\x00\x00\x00\x0cjP  \r\n\x87\n|\xffO\xffQ"),
+    ".ico": re.compile(rb"\x00\x00\x01\x00"),
+    ".pcx": re.compile(rb"\x0a[\x00\x02-\x05][\x00\x01]"),
+    ".wpg": re.compile(rb"\xffWPC"),
+}
+# What a browser reads as a page or a document there.
+_SCRIPTABLE = re.compile(rb"(?:\xef\xbb\xbf|\xfe\xff|\xff\xfe)?[\t\n\x0c\r ]*<|%PDF-")
+
+
+def _is_image(suffix: str, data: bytes) -> bool:
+    """Whether *data*, named with *suffix*, is an image of a kind that Word keeps pictures in."""
+    if suffix in WEB_IMAGE_SUFFIXES or suffix in VECTOR_SUFFIXES:
+        return True
+    if suffix not in IMAGE_SUFFIXES:
+        return False
+    signature = _SIGNATURES.get(suffix)
+    return bool(signature.match(data)) if signature else not _SCRIPTABLE.match(data)
 
 
 MIME_SUFFIXES = {
@@ -208,39 +251,134 @@ def escape_image_alt_text(value: str) -> str:
     return re.sub(r"([\\`*_\[\]|])", r"\\\1", text)
 
 
+class UnsafeSvgError(ConversionError):
+    """An SVG that could run a script where it is opened as a page: one that holds one, or
+    one that cannot be read to tell."""
+
+
 def validate_svg(path: Path) -> ET.Element:
     """Check the SVG at *path*, and return its root."""
+    return _checked_svg(path.read_bytes(), path)
+
+
+def validate_svg_bytes(data: bytes, label: str) -> None:
+    _checked_svg(data, label)
+
+
+class _SvgTree(ET.TreeBuilder):
+    """Builds an SVG's tree, and keeps the targets of its processing instructions, which the
+    tree leaves out, and whether it has a DTD."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.instructions: list[str] = []
+        self.dtd = False
+
+    @override
+    def pi(self, target: str, text: str | None = None) -> ET.Element:
+        self.instructions.append(target)
+        return super().pi(target, text)
+
+    def doctype(self, name: str, pubid: str | None, system: str | None) -> None:
+        self.dtd = True
+
+
+_ENTITY_REFERENCE = re.compile(r"&([^#;&\s][^;&\s]*);")
+_PARAMETER_REFERENCE = re.compile(r"%[^%;\s]+;")
+
+
+def _skips_entities(data: bytes) -> bool:
+    """Whether the parser skips an entity that the SVG *data*, which has a DTD, refers to.
+
+    The parser reads no external DTD, nor the declarations after a reference to a parameter
+    entity. It leaves an entity that it does not know out of an attribute's value, without a
+    word. Chrome reads those declarations. It also knows XHTML's entities, such as &colon;,
+    where the SVG names XHTML's DTD. It can then read a script that the check misses.
+    """
+    declared = {"amp", "apos", "gt", "lt", "quot"}
+    declarations: list[str] = []
+    markup: list[str] = []
+    parser = expat.ParserCreate()
+
+    def ignore(*_: str) -> None:
+        pass
+
+    def entity(name: str, parameter: bool, value: str | None, *_: object) -> None:
+        if not parameter:
+            declared.add(name)
+            markup.append(value or "")
+
+    def end() -> None:
+        parser.DefaultHandler = markup.append
+
+    # The DTD's declarations as written, then the tags and the entities' values, without the
+    # text, comments and instructions, which hold no references.
+    parser.DefaultHandler = declarations.append
+    parser.CharacterDataHandler = parser.CommentHandler = parser.ProcessingInstructionHandler = (
+        ignore
+    )
+    parser.EntityDeclHandler = entity
+    parser.EndDoctypeDeclHandler = end
     try:
-        root = ET.parse(path).getroot()
-    except ET.ParseError as error:
-        raise ConversionError(f"Invalid SVG {path}: {error}") from error
+        parser.Parse(data, True)
+    except expat.ExpatError:
+        return True
+    return bool(_PARAMETER_REFERENCE.search("".join(declarations))) or any(
+        name not in declared
+        for name in _ENTITY_REFERENCE.findall("".join([*declarations, *markup]))
+    )
+
+
+def _checked_svg(data: bytes, path: Path | str) -> ET.Element:
+    tree = _SvgTree()
+    parser = ET.XMLParser(target=tree)
+    try:
+        parser.feed(data)
+        root = parser.close()
+    except (ET.ParseError, LookupError, ValueError) as error:
+        # A browser runs a script that comes before an SVG's first error. It also reads
+        # encodings that ElementTree cannot, such as Shift_JIS.
+        raise UnsafeSvgError(f"Invalid SVG {path}: {error}") from error
+    # A browser applies a stylesheet instruction. An XSLT stylesheet can write a script.
+    if "xml-stylesheet" in tree.instructions or (tree.dtd and _skips_entities(data)):
+        raise UnsafeSvgError(f"SVG contains script: {path}")
     _validate_svg_root(root, path)
     return root
 
 
-def validate_svg_bytes(data: bytes, label: str) -> None:
-    try:
-        root = ET.fromstring(data)
-    except ET.ParseError as error:
-        raise ConversionError(f"Invalid SVG {label}: {error}") from error
-    _validate_svg_root(root, label)
+# A URL that runs script, or opens an HTML page, anywhere in an attribute's value, such as in
+# an animation's list of values for a link.
+_SCRIPT_URL = re.compile(
+    r"(?:java|vb)script:|data:\s*(?:text/html|application/xhtml\+xml)", re.IGNORECASE
+)
 
 
 def _validate_svg_root(root: ET.Element, path: Path | str) -> None:
-    if root.tag.rsplit("}", 1)[-1] != "svg":
-        raise ConversionError(f"SVG has no <svg> root: {path}")
-    ids = [node.get("id", "") for node in root.iter() if node.get("id")]
-    if len(ids) != len(set(ids)):
-        raise ConversionError(f"Duplicate SVG fragment identities in {path}")
-    targets: list[str] = []
+    # Script first, since an SVG that fails only the other checks is still published.
     for node in root.iter():
         name = node.tag.rsplit("}", 1)[-1] if isinstance(node.tag, str) else ""
         handlers = [
             key for key in node.attrib if key.rsplit("}", 1)[-1].casefold().startswith("on")
         ]
         # A script would run where the SVG is opened as a page rather than shown as an image.
-        if name == "script" or handlers:
-            raise ConversionError(f"SVG contains script: {path}")
+        # A browser reads a URL without its tabs and line breaks. It shows HTML only in a
+        # foreignObject, but loads an HTML frame anywhere.
+        if (
+            name in {"script", "foreignObject"}
+            or node.tag.startswith(_XHTML)
+            or handlers
+            or any(
+                ":" in value and _SCRIPT_URL.search(re.sub(r"[\t\n\r]", "", value))
+                for value in node.attrib.values()
+            )
+        ):
+            raise UnsafeSvgError(f"SVG contains script: {path}")
+    if root.tag.rsplit("}", 1)[-1] != "svg":
+        raise ConversionError(f"SVG has no <svg> root: {path}")
+    ids = [node.get("id", "") for node in root.iter() if node.get("id")]
+    if len(ids) != len(set(ids)):
+        raise ConversionError(f"Duplicate SVG fragment identities in {path}")
+    targets: list[str] = []
     css_attributes = {
         "style",
         "clip-path",
@@ -972,7 +1110,8 @@ class ImageStager:
                     background.setdefault(digest, (data, suffix))
         self._converted: dict[str, bytes | str] = {}
         self._findings: dict[str, list[str]] = {}
-        self._published: dict[str, PurePosixPath] = {}
+        # Each image's published name, or None for one that is not published.
+        self._published: dict[str, PurePosixPath | None] = {}
         self._names: set[str] = set()
         self._data = 0
         self.root.mkdir()
@@ -994,14 +1133,24 @@ class ImageStager:
 
     @property
     def count(self) -> int:
-        return len(self._published)
+        return sum(name is not None for name in self._published.values())
 
     def publish(
         self, key: str, data: bytes, preferred: PurePosixPath, report: TransformReport
-    ) -> PurePosixPath:
+    ) -> PurePosixPath | None:
+        """Publish *data* once per *key*, under a name like *preferred*, and return its name, or
+        None for a file that is not an image, or an SVG that could run a script."""
         if key in self._published:
             return self._published[key]
         suffix = preferred.suffix.casefold()
+        if not _is_image(suffix, data):
+            report.skipped(
+                "images",
+                "Word picture's file is not an image; image dropped",
+                f"{preferred.as_posix()} is not an image; image dropped",
+            )
+            self._published[key] = None
+            return None
         content = data
         if suffix in VECTOR_SUFFIXES:
             converted = self._convert(data, suffix, preferred, report)
@@ -1011,6 +1160,14 @@ class ImageStager:
         elif suffix == ".svg":
             try:
                 validate_svg_bytes(data, preferred.as_posix())
+            except UnsafeSvgError as error:
+                report.skipped(
+                    "images",
+                    "Word SVG could run a script; image dropped",
+                    f"{error}; image dropped",
+                )
+                self._published[key] = None
+                return None
             except ConversionError as error:
                 report.skipped(
                     "checks",
@@ -1020,8 +1177,8 @@ class ImageStager:
         elif suffix not in WEB_IMAGE_SUFFIXES:
             report.skipped(
                 "image-conversion",
-                f"{suffix or 'unknown'} images are not converted; published as-is",
-                f"{preferred.as_posix()}: browsers may not display {suffix or 'this'} images",
+                f"{suffix} images are not converted; published as-is",
+                f"{preferred.as_posix()}: browsers may not display {suffix} images",
             )
         name = self._unique(preferred, report)
         destination = self.root.joinpath(*name.parts)
@@ -1032,7 +1189,7 @@ class ImageStager:
 
     def publish_data(
         self, mime: str, data: bytes, report: TransformReport, suffix: str = ""
-    ) -> PurePosixPath:
+    ) -> PurePosixPath | None:
         part = self._parts.get(hashlib.sha256(data).hexdigest())
         if part is not None:
             return self.publish("part:" + part, data, media_name(part, self._media), report)

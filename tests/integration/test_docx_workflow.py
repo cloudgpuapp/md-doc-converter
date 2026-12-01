@@ -2774,6 +2774,117 @@ def test_a_word_svg_with_script_takes_its_raster_fallback(convert: Converter) ->
     assert "SVG contains script" not in warnings
 
 
+def svg_version_without_a_png_copy() -> ET.Element:
+    """A picture as Pandoc writes one when it cannot draw its SVG's PNG copy."""
+    content = image("svg")
+    blip = content.find(f".//{_ooxml.DRAWING}blip")
+    assert blip is not None
+    del blip.attrib[R + "embed"]
+    extension = ET.SubElement(
+        ET.SubElement(blip, _ooxml.DRAWING + "extLst"), _ooxml.DRAWING + "ext"
+    )
+    ET.SubElement(extension, _ooxml.SVG_DRAWING + "svgBlip", {R + "embed": "svg"})
+    return content
+
+
+svg_without_a_png_copy = pytest.mark.parametrize(
+    "picture",
+    [
+        pytest.param(lambda: image("svg"), id="picture"),
+        pytest.param(svg_version_without_a_png_copy, id="svg-version"),
+    ],
+)
+
+
+@svg_without_a_png_copy
+def test_a_word_svg_that_could_run_a_script_without_a_png_copy_is_left_out(
+    convert: Converter, source: Path, picture: Callable[[], ET.Element]
+) -> None:
+    scripted = SVG.replace(b"<path", b"<script>alert(1)</script><path")
+    result, report, warnings = convert.reported(
+        [paragraph("Before"), picture(), paragraph("After")],
+        relations=(("svg", "image", "media/vector.svg", "Internal"),),
+        media={"vector.svg": scripted},
+    )
+    assert result == "Before\n\nAfter\n"
+    assert not (source.parent / ".images").exists()
+    assert "warning: images: SVG contains script: vector.svg; image dropped" in warnings
+    reason = "Word SVG could run a script; image dropped"
+    assert dict(report.records["images"].skipped) == {reason: 1}
+    assert report.sections[reason] == "word"
+    assert not any("fallback image is used" in finding for finding in report.findings)
+
+
+@svg_without_a_png_copy
+def test_a_word_svg_with_unresolved_resources_without_a_png_copy_is_published_as_is(
+    convert: Converter, picture: Callable[[], ET.Element]
+) -> None:
+    linked = SVG.replace(b"<path", b'<image href="https://example.test/logo.png"/><path')
+    result, report, warnings = convert.reported(
+        [picture()],
+        relations=(("svg", "image", "media/vector.svg", "Internal"),),
+        media={"vector.svg": linked},
+    )
+    assert result == "![Diagram](.images/Synthetic%20Guide/vector.svg)\n"
+    assert (
+        "warning: checks: Unresolved SVG resource in vector.svg: 'https://example.test/logo.png'"
+        in warnings
+    )
+    reason = "Word SVG has unresolved resources or is malformed; published as-is"
+    assert dict(report.records["checks"].skipped) == {reason: 1}
+    assert report.sections[reason] == "word"
+
+
+@pytest.mark.parametrize(
+    ("name", "data"),
+    [
+        pytest.param("page.html", b"<html><script>alert(1)</script></html>", id="web-page"),
+        pytest.param(
+            "drawing.xml", SVG.replace(b"<path", b"<script>alert(1)</script><path"), id="xml"
+        ),
+        pytest.param("picture", b"<html><script>alert(1)</script></html>", id="no-suffix"),
+        pytest.param(
+            "drawing.pcz", b"<html><script>alert(1)</script></html>", id="web-page-as-an-image"
+        ),
+        pytest.param(
+            "drawing.dib",
+            b"\n<html><script>alert(1)</script></html>",
+            id="web-page-as-an-image-without-a-signature",
+        ),
+        pytest.param("scan.tif", b"synthetic", id="other-data-as-an-image"),
+    ],
+)
+def test_a_word_picture_whose_file_is_not_an_image_is_left_out(
+    name: str, data: bytes, convert: Converter, source: Path
+) -> None:
+    result, report, warnings = convert.reported(
+        [paragraph("Before"), image("file"), paragraph("After")],
+        relations=(("file", "image", f"media/{name}", "Internal"),),
+        media={name: data},
+    )
+    assert result == "Before\n\nAfter\n"
+    assert not (source.parent / ".images").exists()
+    assert f"warning: images: {name} is not an image; image dropped" in warnings
+    reason = "Word picture's file is not an image; image dropped"
+    assert dict(report.records["images"].skipped) == {reason: 1}
+    assert report.sections[reason] == "word"
+
+
+def test_a_word_picture_of_an_image_type_that_browsers_do_not_show_is_published_as_is(
+    convert: Converter,
+) -> None:
+    result, report, warnings = convert.reported(
+        [image("tif")],
+        relations=(("tif", "image", "media/scan.tif", "Internal"),),
+        media={"scan.tif": b"II*\x00synthetic TIFF"},
+    )
+    assert result == "![Diagram](.images/Synthetic%20Guide/scan.tif)\n"
+    assert "warning: image-conversion: scan.tif: browsers may not display .tif images" in warnings
+    assert dict(report.records["image-conversion"].skipped) == {
+        ".tif images are not converted; published as-is": 1
+    }
+
+
 @pytest.mark.parametrize("kind", ["pict", "object"])
 def test_legacy_picture_and_object_previews_keep_metadata(
     kind: str, convert: Converter, pandoc: str
