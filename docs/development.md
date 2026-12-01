@@ -79,6 +79,15 @@ tell how each part works.
   the imperative and without a final period, such as "Leave HTML comments out
   of rendered HTML"; the body says what happened before, what happens now, and
   why.
+- **Pull requests:** every change reaches `main` through a pull request, which
+  is squash-merged, so its title becomes the commit's subject and is written as
+  one. A ruleset on `main` requires every CI check to pass and every
+  conversation to be resolved before merging, and refuses force pushes and
+  deleting the branch; a repository admin may merge a pull request whose checks
+  have not passed, but nobody can push to `main` directly. A release's notes
+  list the pull requests merged since the last release, by title, so a change
+  made outside one would be missing from them; label each pull request for what
+  it changes for users, as [Releasing](#releasing) describes.
 
 ## Documentation
 
@@ -276,6 +285,10 @@ The lint and test jobs run the same make tasks on every system, in each runner's
 default shell: bash on Linux and macOS, and PowerShell on Windows. The `install`
 job runs its checks with bash on all of them.
 
+The ruleset on `main` requires each job's check by its name, such as "Lint and
+core tests (Linux)", so renaming, adding or removing a job also changes the
+ruleset's required checks, in the repository's settings.
+
 ## Building
 
 `make build` writes the wheel and sdist to `dist/` with
@@ -304,13 +317,28 @@ with the same files. Pushing a tag `vX.Y.Z` starts
 3. uploads the `build` job's files to PyPI from the `pypi` environment, by
    trusted publishing, which needs no API token, with attestations that tie
    each file to the run;
-4. makes the GitHub release, with the same files and notes listing the pull
-   requests merged since the last release.
+4. makes the GitHub release, with the same files, and notes that say how to
+   install or upgrade to it and list the pull requests merged since the last
+   release.
+
+The notes list each pull request under a heading for its label, as
+`.github/release.yml` sets: Breaking changes for `breaking-change`, New
+features for `enhancement`, Bug fixes for `bug`, Renderer updates for
+`renderer`, and Other changes for the rest. They leave out a pull request
+labeled `ignore-for-release`, for a change that users never see. Dependabot
+labels its own, as `.github/dependabot.yml` sets: `renderer` for the npm
+packages, which change what `setup` installs, and `ignore-for-release` for the
+Python packages and the actions, which only development and the CI use; take
+that label off an update that does change what users see.
 
 To release:
 
-1. Raise the version with `uv version --bump patch`, `minor` or `major`, which
+1. Raise the version with `uv version --bump major`, `minor` or `patch`, which
    changes `pyproject.toml` and `uv.lock`, and merge the change into `main`.
+   As semantic versioning asks, raise `major` if a pull request since the last
+   release is labeled `breaking-change`, such as one that changes or removes a
+   command, an option or what a command writes; otherwise `minor` if one is
+   labeled `enhancement`; otherwise `patch`.
 
 2. Tag the merged commit and push the tag, which releases it once the CI jobs
    pass:
