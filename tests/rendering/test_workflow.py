@@ -14,15 +14,10 @@ import zlib
 from pathlib import Path
 from urllib.parse import unquote
 
+from md_doc_converter.markdown.file_paths import url_path
 from tests.support.suites import poppler
 
 CLI = (sys.executable, "-m", "md_doc_converter")
-SETTINGS = {
-    "MD_DOC_CONVERTER_HEADER",
-    "MD_DOC_CONVERTER_FOOTER",
-    "MD_DOC_CONVERTER_PDF_TIMEOUT",
-    "MD_DOC_CONVERTER_LANG",
-}
 
 
 def png_chunk(kind: bytes, payload: bytes) -> bytes:
@@ -44,9 +39,8 @@ def pixel_png() -> bytes:
 
 
 def command(directory: Path, *arguments: str) -> None:
-    """Run a command in *directory*, without the user's rendering settings; it must succeed."""
-    environment = {key: value for key, value in os.environ.items() if key not in SETTINGS}
-    environment["PYTHONDONTWRITEBYTECODE"] = "1"
+    """Run a command in *directory*; it must succeed."""
+    environment = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
     result = subprocess.run(
         list(arguments),
         cwd=directory,
@@ -246,9 +240,10 @@ def test_a_document_from_elsewhere_cannot_read_local_files_into_its_output(
         'request.send(); document.getElementById("leak").textContent = "LEAKED " + '
         "request.responseText;"
     )
+    # The absolute target as written here: on Windows /C:/..., since C:\... is a URL of scheme c.
     (docs / "page.md").write_text(
         "# Page\n\n![inside](pixel.png)\n\n"
-        f"![absolute]({secret}) ![relative](../secret.png)\n\n"
+        f"![absolute]({url_path(str(secret))}) ![relative](../secret.png)\n\n"
         f'<img src="{secret.as_uri()}">\n\n<p id="leak">Kept</p>\n\n'
         f"<script>\n{read_secret}\n</script>\n",
         encoding="utf-8",

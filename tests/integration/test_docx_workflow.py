@@ -887,8 +887,10 @@ def test_paragraphs_pandoc_reads_as_headings_are_not_list_items(convert: Convert
         styles=(contents,),
         extras={"word/numbering.xml": numbering_xml()},
     )
+    assert re.search(r"^# Contents$", result, re.MULTILINE)
+    # Alpha's number is left out: Word numbers Contents in the same list, as 7, and Alpha 8.
+    assert re.search(r"^\d+\.\s+Alpha$", result, re.MULTILINE)
     assert report.status("lists") == "applied"
-    assert "Contents" in result
     assert "lists:" not in warnings
 
 
@@ -3892,11 +3894,25 @@ def test_word_editing_protection_and_classification_metadata_remain_in_bundle(
         b'<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
         b'<w:documentProtection w:edit="readOnly" w:enforcement="1"/></w:settings>'
     )
-    write_docx(source, [paragraph("Protected source")], extras={"word/settings.xml": protection})
+    # A made-up sensitivity label, which Office keeps among the custom properties.
+    label = (
+        b"<Properties"
+        b' xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties"'
+        b' xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes">'
+        b'<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2"'
+        b' name="MSIP_Label_00000000-0000-0000-0000-000000000000_Enabled">'
+        b"<vt:lpwstr>true</vt:lpwstr></property></Properties>"
+    )
+    write_docx(
+        source,
+        [paragraph("Protected source")],
+        extras={"word/settings.xml": protection, "docProps/custom.xml": label},
+    )
     diagnostics = tmp_path / "diagnostics"
     _pipeline.convert_docx(source, keep_intermediates=diagnostics)
     with zipfile.ZipFile(diagnostics / "prepared.docx") as archive:
         assert archive.read("word/settings.xml") == protection
+        assert archive.read("docProps/custom.xml") == label
 
 
 def test_one_level_lists_in_table_cells_become_lines(convert: Converter) -> None:
@@ -4143,12 +4159,15 @@ def test_source_local_hyperlink_is_rebased_and_validated(
     asset = tmp_path / "Other File.txt"
     asset.write_text("retained local target", encoding="utf-8")
     output = tmp_path / "different" / "guide.md"
-    result, _stats = convert(
+    result, report, warnings = convert.reported(
         [hyperlink("Local target", relation="local")],
         output=output,
         relations=(("local", "hyperlink", "Other%20File.txt", "External"),),
     )
     assert "../Other%20File.txt" in result
+    assert report.status("checks") == "applied"
+    assert not report.records["checks"].skipped
+    assert "checks:" not in warnings
 
 
 def test_prepared_markdown_replaces_stale_content_for_fragment_validation(
@@ -4351,5 +4370,5 @@ def test_malformed_uri_is_kept_and_reported(convert: Converter) -> None:
         [hyperlink("Broken", relation="broken")],
         relations=(("broken", "hyperlink", "https://[bad", "External"),),
     )
-    assert "Broken" in result
+    assert result == "[Broken](https://[bad)\n"
     assert "Invalid retained URI" in warnings
