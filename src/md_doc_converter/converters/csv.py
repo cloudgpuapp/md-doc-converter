@@ -35,26 +35,31 @@ def detect_delimiter(text: str) -> str:
 
 
 def csv_to_md(csv_path: Path, delimiter: str | None = None) -> str:
-    """Return the Markdown string for a single CSV file.
+    """The page for the CSV file *csv_path*, or "" when it holds no text; *delimiter* is
+    detected from its header line unless given.
 
-    *delimiter* is detected from the header line unless given.
+    A file that is not UTF-8, that the csv module cannot read or that has a row wider than its
+    header raises ValueError, which names the file.
     """
-    # Excel's "CSV UTF-8" starts the file with a byte-order mark, which is not data.
-    text = csv_path.read_text(encoding="utf-8-sig")
+    try:
+        # Excel's "CSV UTF-8" starts the file with a byte-order mark, which is not data.
+        text = csv_path.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError as error:
+        raise ValueError(f"{csv_path}: not UTF-8 ({error}); save it as CSV UTF-8") from error
     reader = csv.reader(
         io.StringIO(text, newline=""), delimiter=delimiter or detect_delimiter(text)
     )
-    rows = trim_empty_edges(list(reader))
-    if not rows:
-        return ""
     try:
+        rows = trim_empty_edges(list(reader))
+        if not rows:
+            return ""
         return table_page(
             rows,
             title=csv_path.stem.replace("-", " "),
             source=csv_path.name,
             command="csv-to-md",
         )
-    except ValueError as error:
+    except (csv.Error, ValueError) as error:
         raise ValueError(f"{csv_path}: {error}") from error
 
 
@@ -99,21 +104,31 @@ def convert(
         print(f"No CSV files found{hint if left_out else ''}.")
         return
 
+    pages: list[tuple[Path, Path]] = []
     for csv_path in csv_files:
+        out = Path(output_dir) if output_dir else csv_path.parent
+        if output_dir and src.is_dir():
+            out /= csv_path.parent.relative_to(src)
+        md_path = out / f"{csv_path.stem}.md"
+        # Such as a Markdown file given by mistake. Resolved, the paths match through folders
+        # that writing would make; samefile matches another name for the input, such as one in
+        # another case where the file system ignores case.
+        if md_path.resolve() == csv_path.resolve() or (
+            md_path.exists() and md_path.samefile(csv_path)
+        ):
+            raise ValueError(f"{csv_path}: its page would replace it")
+        pages.append((csv_path, md_path))
+
+    for csv_path, md_path in pages:
         md_text = csv_to_md(csv_path, delimiter)
         if not md_text:
             print(f"Skipped (empty): {csv_path}")
             continue
 
-        out = Path(output_dir) if output_dir else csv_path.parent
-        if output_dir and src.is_dir():
-            out /= csv_path.parent.relative_to(src)
-        md_path = out / f"{csv_path.stem}.md"
-
         if dry_run:
             print(f"Would write: {md_path}")
         else:
-            out.mkdir(parents=True, exist_ok=True)
+            md_path.parent.mkdir(parents=True, exist_ok=True)
             md_path.write_text(md_text, encoding="utf-8", newline="\n")
             print(f"Written: {md_path}")
 

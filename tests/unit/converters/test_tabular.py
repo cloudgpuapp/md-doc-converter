@@ -317,10 +317,10 @@ def test_excel_to_csv_writes_a_csv_file_for_each_table(
         "Pin-Assignments.csv",
     ]
     assert (out / "Pin-Assignments.csv").read_bytes() == (
-        b'Signal,Width,Note\r\nready,1,\r\n<mask> | `x`,2.5,"two\nlines"\r\n'
+        b'"Signal","Width","Note"\r\nready,1,\r\n<mask> | `x`,2.5,"two\nlines"\r\n'
     )
     # openpyxl wrote no cached value for the formula, so its cell is empty.
-    assert (out / "Clocks-&-Resets.csv").read_bytes() == b"Name,,Edge\r\n"
+    assert (out / "Clocks-&-Resets.csv").read_bytes() == b'"Name","","Edge"\r\n'
     assert capsys.readouterr().out == (
         f"Written: {out / 'Pin-Assignments.csv'}\nSkipped (empty): Empty\n"
         f"Written: {out / 'Clocks-&-Resets.csv'}\n"
@@ -370,6 +370,34 @@ def test_excel_to_md_writes_the_pages_csv_to_md_writes_from_excel_to_csv(
         assert b"\r" not in (pages / name).read_bytes() + (tmp_path / "csv" / name).read_bytes()
 
 
+def test_a_header_with_semicolons_and_tabs_keeps_its_columns_through_csv(tmp_path: Path) -> None:
+    workbook = openpyxl.Workbook()
+    steps = workbook.active
+    assert steps is not None
+    steps.title = "Steps"
+    steps.append(["Step; owner"])
+    steps.append(["Check it; then close it"])
+    signals = workbook.create_sheet("Signals")
+    signals.append(["Signal; alias; old name", "Width\tin bits"])
+    signals.append(["ready", 1])
+    source = tmp_path / "steps.xlsx"
+    workbook.save(source)
+    workbook.close()
+
+    assert main(["excel-to-md", str(source), "-o", str(tmp_path / "md")]) == 0
+    assert main(["excel-to-csv", str(source), "-o", str(tmp_path / "csv")]) == 0
+    assert main(["csv-to-md", str(tmp_path / "csv")]) == 0
+
+    for name in ("Steps.md", "Signals.md"):
+        direct = (tmp_path / "md" / name).read_text(encoding="utf-8").splitlines()
+        two_steps = (tmp_path / "csv" / name).read_text(encoding="utf-8").splitlines()
+        assert two_steps[4:] == direct[4:]
+    # csv-to-md detects the delimiter from what the header line holds outside quotes.
+    assert (tmp_path / "csv" / "Signals.csv").read_bytes() == (
+        b'"Signal; alias; old name","Width\tin bits"\r\nready,1\r\n'
+    )
+
+
 def test_cells_are_written_as_excel_shows_them(tmp_path: Path) -> None:
     shown_values = [
         (True, "General", "TRUE"),
@@ -402,8 +430,92 @@ def test_other_number_formats_are_written_as_general(tmp_path: Path) -> None:
     assert values_csv(tmp_path, general) == ["-0.333333333", "0.666666667"]
 
 
+def test_a_currency_symbol_in_brackets_is_written_with_its_number(tmp_path: Path) -> None:
+    currencies = [
+        (1234.5, "[$€-2] #,##0.00", "€ 1,234.50"),
+        (1234.5, "[$€-2]\\ #,##0.00", "€ 1,234.50"),
+        (1234.5, "#,##0.00\\ [$€-1]", "1,234.50 €"),
+        (1234.5, "[$CHF-100C] #,##0.00", "CHF 1,234.50"),
+        # The minus sign comes first, as Excel shows it.
+        (-1234.5, "[$$-409]#,##0.00", "-$1,234.50"),
+        # A locale without a currency shows nothing.
+        (1234.5, "[$-409]#,##0.00", "1,234.50"),
+    ]
+    assert values_csv(tmp_path, currencies) == [text for *_, text in currencies]
+
+
+def test_conditions_choose_the_section_as_excel_does(tmp_path: Path) -> None:
+    conditional = [
+        (0.5, "[<1]0.00;0", "0.50"),
+        (5, "[<1]0.00;0", "5"),
+        (-5, "[<1]0.00;0", "-5.00"),
+        (150, "[Red][<=100]0.0;[Blue][>100]0", "150"),
+        # What meets neither condition takes the third section, and in a format of two, General,
+        # where Excel shows #####.
+        (5.25, "[>=100]0;[<=-100]0.0;0.000", "5.250"),
+        (-5.25, "[>=100]0;[<=-100]0.0;0.000", "-5.250"),
+        (5.25, "[>=100]0;[<=-100]0.0", "5.25"),
+        # Without a condition, the first section is for numbers above zero.
+        (0, "0.0;[=-1]0.0;0.000", "0.000"),
+        # Excel shows a negative number without its minus sign, as in a section for negative
+        # numbers, where only negative numbers meet the condition; it is written as General.
+        (-1, "0.0;[=-1]0.0;0.000", "-1"),
+        (-150, "[>=100]0;[<=-100]0.0;0.000", "-150"),
+        # So does a second section of two without a condition, after most conditions.
+        (-5, "[<-6]0;0.00", "-5"),
+        (-5, "[=1]0;0.00", "-5.00"),
+    ]
+    assert values_csv(tmp_path, conditional) == [text for *_, text in conditional]
+
+
+def test_durations_are_written_as_excel_shows_them(tmp_path: Path) -> None:
+    hours = datetime.timedelta(hours=36, minutes=15)
+    durations = [
+        (hours, "[h]:mm:ss", "36:15:00"),
+        (hours, "[h]:mm", "36:15"),
+        (datetime.timedelta(minutes=90, seconds=5), "[mm]:ss", "90:05"),
+        (datetime.timedelta(minutes=5), "[hh]:mm", "00:05"),
+        # Excel rounds to the second where it shows none, and to the decimals that it shows.
+        (datetime.timedelta(hours=1, minutes=59, seconds=59, milliseconds=500), "[h]:mm", "2:00"),
+        (datetime.timedelta(seconds=75, milliseconds=125), "[m]:ss.00", "1:15.13"),
+        (datetime.timedelta(seconds=75, milliseconds=125), "[ss].0", "75.1"),
+        # A format with text gives hours and minutes, and the seconds unless they are zero.
+        (hours, '[h]" hours"', "36:15"),
+        (hours + datetime.timedelta(seconds=5), '[h]" hours"', "36:15:05"),
+        # Excel shows a negative duration only with the 1904 date system, and with its sign.
+        (-datetime.timedelta(hours=1, minutes=30), "[h]:mm", "-1:30"),
+    ]
+    assert values_csv(tmp_path, durations) == [text for *_, text in durations]
+
+
+def test_times_keep_the_decimals_of_a_second_that_their_format_shows(tmp_path: Path) -> None:
+    # The last moment that openpyxl gives of Excel's last day, which is datetime's too.
+    last = datetime.datetime(9999, 12, 31, 23, 59, 59, 999_000)
+    times = [
+        (datetime.time(9, 30, 15, 250_000), "hh:mm:ss.000", "09:30:15.250"),
+        (datetime.time(0, 1, 2, 340_000), "mm:ss.0", "00:01:02.3"),
+        (datetime.time(9, 30), "hh:mm:ss.00", "09:30:00.00"),
+        (
+            datetime.datetime(2026, 11, 10, 9, 30, 0, 500_000),
+            "yyyy-mm-dd hh:mm:ss.000",
+            "2026-11-10 09:30:00.500",
+        ),
+        # Excel rounds to the decimals that it shows, and to the second without them.
+        (datetime.time(9, 30, 59, 960_000), "h:mm:ss.0", "09:31:00.0"),
+        (datetime.time(9, 30, 15, 600_000), "h:mm:ss", "09:30:16"),
+        (datetime.datetime(2026, 11, 10, 23, 59, 59, 700_000), "m/d/yyyy h:mm:ss", "2026-11-11"),
+        # It has no next day to round into, so its fraction is cut.
+        (last, "m/d/yyyy h:mm:ss", "9999-12-31 23:59:59"),
+        (last, "m/d/yyyy h:mm:ss.0", "9999-12-31 23:59:59.9"),
+    ]
+    assert values_csv(tmp_path, times) == [text for *_, text in times]
+
+
 def values_csv(
-    folder: Path, values: Sequence[tuple[bool | float | datetime.datetime, str, str]]
+    folder: Path,
+    values: Sequence[
+        tuple[bool | float | datetime.datetime | datetime.time | datetime.timedelta, str, str]
+    ],
 ) -> list[str]:
     """The cells that excel-to-csv writes of a column of *values*, each in its number format."""
     workbook = openpyxl.Workbook()
@@ -437,7 +549,7 @@ def test_the_empty_rows_and_columns_around_a_table_are_left_out(tmp_path: Path) 
     assert main(["excel-to-csv", str(source)]) == 0
     assert main(["excel-to-md", str(source)]) == 0
 
-    assert (tmp_path / "Margin.csv").read_bytes() == b"Signal,Width\r\nready,\r\n,1\r\n"
+    assert (tmp_path / "Margin.csv").read_bytes() == b'"Signal","Width"\r\nready,\r\n,1\r\n'
     assert (
         (tmp_path / "Margin.md")
         .read_text(encoding="utf-8")
@@ -543,7 +655,7 @@ def test_a_cell_without_its_reference_keeps_its_column(tmp_path: Path, start: by
 
     assert main(["excel-to-csv", str(source)]) == 0
 
-    assert (tmp_path / "Gaps.csv").read_bytes() == b"a,,b\r\n"
+    assert (tmp_path / "Gaps.csv").read_bytes() == b'"a","","b"\r\n'
 
 
 @pytest.mark.parametrize(
@@ -611,7 +723,7 @@ def test_openpyxl_does_not_warn_of_what_it_would_leave_out_of_a_saved_workbook(
         assert main(["excel-to-csv", str(source)]) == 0
 
     assert [str(warning.message) for warning in caught] == []
-    assert (tmp_path / "Rules.csv").read_bytes() == b"Signal\r\n"
+    assert (tmp_path / "Rules.csv").read_bytes() == b'"Signal"\r\n'
 
 
 def test_worksheet_names_become_file_names_that_windows_and_wikis_accept(
@@ -784,6 +896,47 @@ def test_csv_to_md_reports_a_missing_input(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
+    ("name", "output"),
+    [
+        pytest.param("notes.md", None, id="markdown"),
+        # notes.MD's page is notes.md, which is notes.MD itself where the file system ignores
+        # case, as macOS's and Windows's do by default.
+        pytest.param("notes.MD", None, id="other-case"),
+        # The folder new/.. is the input's folder once new/ exists, as writing would make it.
+        pytest.param("notes.md", "new/..", id="output-folder"),
+    ],
+)
+def test_csv_to_md_never_writes_a_page_over_its_input(
+    tmp_path: Path, name: str, output: str | None
+) -> None:
+    source = tmp_path / name
+    source.write_text("# Notes\n\nSome text\n", encoding="utf-8")
+    options = ["-o", str(tmp_path / output)] if output else []
+
+    if output or (tmp_path / "notes.md").exists():
+        message = f"^csv-to-md: error: {re.escape(str(source))}: its page would replace it$"
+        with pytest.raises(SystemExit, match=message):
+            main(["csv-to-md", str(source), *options])
+        assert list(tmp_path.iterdir()) == [source]
+    else:
+        assert main(["csv-to-md", str(source), *options]) == 0
+    assert source.read_text(encoding="utf-8") == "# Notes\n\nSome text\n"
+
+
+def test_csv_to_md_checks_every_page_before_writing_any(tmp_path: Path) -> None:
+    for name in ("a.csv", "b.csv"):
+        (tmp_path / name).write_text("Name\nvalue\n", encoding="utf-8")
+    # Where b.csv's page would go, a link to b.csv: a hard link, which every system can make.
+    (tmp_path / "b.md").hardlink_to(tmp_path / "b.csv")
+
+    with pytest.raises(SystemExit, match=r"b\.csv: its page would replace it$"):
+        main(["csv-to-md", str(tmp_path)])
+
+    assert not (tmp_path / "a.md").exists()
+    assert (tmp_path / "b.csv").read_text(encoding="utf-8") == "Name\nvalue\n"
+
+
+@pytest.mark.parametrize(
     ("content", "header"),
     [
         pytest.param(
@@ -826,6 +979,27 @@ def test_csv_to_md_names_the_row_wider_than_the_header(tmp_path: Path) -> None:
         ValueError, match=r"row 3 has 3 cells but the header has 2; refusing to discard data$"
     ):
         csv_to_md.csv_to_md(source)
+
+
+@pytest.mark.parametrize(
+    ("content", "message"),
+    [
+        # As Excel's "CSV (Comma delimited)" saves it in Western Europe, in Windows-1252.
+        pytest.param(
+            "Name,Reading\nprobe,25°C\n".encode("cp1252"),
+            r"not UTF-8 \(.* byte 0xb0 in position 21: .*\); save it as CSV UTF-8",
+            id="not-utf-8",
+        ),
+        pytest.param(b"Name\n" + b"x" * 200_000 + b"\n", "field larger than field limit", id="csv"),
+    ],
+)
+def test_csv_to_md_names_a_file_that_it_cannot_read(
+    tmp_path: Path, content: bytes, message: str
+) -> None:
+    source = tmp_path / "probes.csv"
+    source.write_bytes(content)
+    with pytest.raises(SystemExit, match=f"^csv-to-md: error: {re.escape(str(source))}: {message}"):
+        main(["csv-to-md", str(source)])
 
 
 def test_csv_to_md_converts_every_csv_file_of_a_folder_outside_git(

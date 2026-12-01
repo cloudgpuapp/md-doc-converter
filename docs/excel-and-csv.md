@@ -14,8 +14,9 @@ writing.
 ## Workbooks
 
 `excel-to-md` writes a page for each worksheet, and `excel-to-csv` a CSV file,
-from which `csv-to-md` writes the same table. Empty worksheets and chart sheets
-are skipped.
+from which `csv-to-md` writes the same table: `excel-to-csv` quotes every field
+of the header row, so that `csv-to-md` takes none of its semicolons or tabs for
+the delimiter. Empty worksheets and chart sheets are skipped.
 
 - A page's title is its worksheet's name, and its file's name comes from it: a
   worksheet `Pin Assignments` becomes `Pin-Assignments.md`, titled "Pin
@@ -50,7 +51,9 @@ entries whose names begin with `.` are skipped, and so are Git-ignored files,
 unless Git ignores the folder itself. Each page has a heading from the file
 name, with hyphens as spaces, a note that it is generated, and the table,
 without the empty rows and columns around its text. Short rows are padded; rows
-wider than the header fail instead of silently dropping cells.
+wider than the header fail instead of silently dropping cells. A file whose page
+would be the file itself, such as a Markdown file given by mistake, is refused
+before any page is written.
 
 CSV files are read as UTF-8, with or without the byte-order mark that Excel's
 "CSV UTF-8" format writes. Each file's delimiter is detected from its header
@@ -68,13 +71,22 @@ them, as Excel's own CSV export writes them:
   `123456789012` as `1.23457E+11`;
 - a number in a format of digits, with decimals, a thousands separator, and a
   percent sign or an exponent, such as `#,##0.00`, `0%` and `0.00E+00`, as
-  Excel shows it;
+  Excel shows it, also with a currency symbol in brackets, as
+  `[$€-2] #,##0.00` shows `€ 1,234.50`;
+- a number in a format whose sections have conditions, such as `[<1]0.00;0`,
+  with the section that Excel chooses, so 0.5 shows as `0.50` and 5 as `5`, but
+  as General where Excel shows `#####` or leaves out a minus sign;
 - a number in any other format, such as one with text, as General shows it;
 - a negative number in a format with a section for negative numbers, such as
   `0.00;(0.00)`, and zero in a format with a section for zero, as General shows
   them too;
 - dates and times in ISO 8601, such as `2026-11-10 09:30`, whatever their
-  format.
+  format, but with the decimals of a second that it shows, as `09:30:15.250` in
+  `hh:mm:ss.000`, and rounded as Excel rounds them;
+- durations as Excel shows them in an elapsed-time format, so 36 hours and 15
+  minutes shows as `36:15:00` in `[h]:mm:ss` and as `2175:00` in `[mm]:ss`, and
+  in one with text, such as `[h]" hours"`, as hours and minutes, with the
+  seconds unless they are zero.
 
 Cell contents and page titles stay literal: backslashes, pipes, HTML-like text,
 entity names, code delimiters, and Markdown punctuation remain text, not
