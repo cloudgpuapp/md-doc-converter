@@ -69,6 +69,9 @@ def resolve_relative_paths(
         url = urlsplit(target)
         if url.scheme or url.netloc or not url.path or url.path.startswith("/"):
             return target
+        # A path on another share, such as \\server\share\chart.png on Windows, is not relative.
+        if file_paths.elsewhere(file_paths.file_path(url.path), source_path):
+            return target
         resolved = posixpath.normpath(posixpath.join(directory, url.path))
         result = urlunsplit(("", "", resolved, url.query, url.fragment))
         if result != target:
@@ -306,6 +309,9 @@ def warn_broken_images(
             return
         path = unquote(url.path)
         resolved = os.path.normpath(source_dir / file_paths.file_path(url.path))
+        # The embedder reports an image on another share, which is not looked at.
+        if file_paths.elsewhere(resolved, source_path):
+            return
         if resolved not in warned_files and not Path(resolved).is_file():
             warned_files.add(resolved)
             active().warning(
@@ -430,7 +436,8 @@ def warn_crossfile_md_links(
 ) -> None:
     """Warn, once for each target, about the links to .md files, which only rendering a folder
     turns into heading links: a link to a missing file is broken, and one to an existing file
-    stays a link to the file."""
+    stays a link to the file. On Windows, a file on a share other than the input's is not
+    looked at, as a URL is not."""
     if source_path is None:
         return
 
@@ -441,10 +448,13 @@ def warn_crossfile_md_links(
         url = urlsplit(target)
         if image or url.scheme or url.netloc or not url.path.lower().endswith(".md"):
             return target
+        linked = source_dir / file_paths.file_path(url.path)
+        if file_paths.elsewhere(str(linked), source_path):
+            return target
         if target in warned:
             return target
         warned.add(target)
-        if (source_dir / file_paths.file_path(url.path)).is_file():
+        if linked.is_file():
             active().warning(
                 f"cross-file link to '{target}' will not resolve in single-file output; "
                 "render the containing folder instead",
@@ -919,8 +929,19 @@ def image_root(source: Path) -> Path:
     folder, or a folder's parent, which holds the folder's title page and the images that
     docx-to-md writes beside it.
     """
-    top = _git_toplevel(source if source.is_dir() else source.parent)
-    return top if top is not None else source.parent.resolve()
+    folder = source if source.is_dir() else source.parent
+    top = _git_toplevel(folder)
+    if top is None:
+        return source.parent.resolve()
+    resolved = folder.resolve()
+    if resolved.is_relative_to(top):
+        return top
+    # Git spells the work tree as the disk does, and the images' paths as *source* does: on a
+    # file system that ignores case, such as macOS's, the two may differ in case.
+    identity = _identity(top)
+    return next(
+        (parent for parent in (resolved, *resolved.parents) if _identity(parent) == identity), top
+    )
 
 
 class ImageEmbedder:
@@ -978,8 +999,12 @@ class ImageEmbedder:
             if not self.download:
                 return self._left(target, "rendering downloads images only with --download-images")
             return self._download(target)
+        local = file_paths.file_path(url.path)
+        # Windows would connect to the computer of another share just to look at a path on it.
+        if file_paths.elsewhere(local, str(self.root)):
+            return self._left(target, f"it is outside {self.root}")
         try:
-            path = Path(file_paths.file_path(url.path)).resolve(strict=True)
+            path = Path(local).resolve(strict=True)
         except OSError, RuntimeError:
             return self._left(target, None)  # warn_broken_images names a missing image.
         if not path.is_relative_to(self.root):

@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import json
+import ntpath
 import subprocess
-from pathlib import Path
+import sys
+from pathlib import Path, PureWindowsPath
+from types import SimpleNamespace
+from typing import Self
 
 import pytest
 
-from md_doc_converter.markdown import preprocess
+from md_doc_converter.markdown import file_paths, preprocess
 from md_doc_converter.markdown.document import MarkdownDocument
 from md_doc_converter.markdown.file_paths import url_path
 from tests.support import documents
@@ -155,6 +159,24 @@ def test_images_are_embedded_from_the_repository_or_the_folder_holding_the_input
     assert preprocess.image_root(source) == holder.resolve()
 
 
+if sys.platform == "darwin":
+    # macOS's file system ignores case.
+
+    def test_images_are_embedded_from_a_repository_whose_name_is_typed_in_another_case(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        project = tmp_path / "Project"
+        (project / "docs").mkdir(parents=True)
+        subprocess.run(["git", "init", "--quiet", str(project)], check=True)
+        (project / "docs" / "page.md").write_text("![chart](chart.png)\n", encoding="utf-8")
+        (project / "docs" / "chart.png").write_bytes(b"chart")
+
+        prepared = preprocess.prepare_markdown(tmp_path / "project" / "docs" / "page.md")
+
+        assert capsys.readouterr().err == ""
+        assert list(prepared.images.values()) == ["Y2hhcnQ="]
+
+
 def test_images_shown_by_url_are_downloaded_once_each(
     web: WebServer, tmp_path: Path, pandoc: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -205,4 +227,78 @@ def test_an_image_whose_server_sends_no_valid_media_type_stays_a_reference(
         f"md-doc-converter: warning: image {url} is not embedded: "
         "the server sent no valid media type"
         for url in (escaped, quoted)
+    ]
+
+
+# A network share of a simulated Windows computer, which holds the document and its images.
+SHARE = r"\\fs\team"
+SHARED = {rf"{SHARE}\docs\images\chart.png": b"chart"}
+
+
+class OnWindows(PureWindowsPath):
+    """A path on a simulated Windows computer, whose only files are SHARED. Looking at any
+    other path fails the test."""
+
+    def _looked_at(self) -> str:
+        path = ntpath.normpath(self)
+        if not path.lower().startswith(SHARE + "\\"):
+            pytest.fail(f"looked at {path}, which is not on {SHARE}")
+        return path
+
+    def resolve(self, strict: bool = False) -> Self:
+        path = self._looked_at()
+        if strict and path not in SHARED:
+            raise FileNotFoundError(path)
+        return type(self)(path)
+
+    def is_file(self) -> bool:
+        return self._looked_at() in SHARED
+
+    def read_bytes(self) -> bytes:
+        return SHARED[self._looked_at()]
+
+
+@pytest.fixture
+def on_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Markdown prepared as on Windows, whose paths are OnWindows paths."""
+    monkeypatch.setattr(file_paths, "WINDOWS", True)
+    monkeypatch.setattr(preprocess, "os", SimpleNamespace(path=ntpath))
+    monkeypatch.setattr(preprocess, "Path", OnWindows)
+
+
+@pytest.mark.usefixtures("on_windows")
+def test_on_windows_a_document_cannot_make_rendering_look_at_another_computers_share(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Each names a file on \\host\share: a device path's .. goes up over its drive or share, and
+    # the last goes up out of the document's share as URL paths do, while Windows stops at the
+    # share, where the file is missing.
+    elsewhere = [
+        "////host/share/a.png",
+        "/\\host\\share\\b.png",
+        "%2F%2Fhost/share/c.png",
+        "file:////host/share/d.png",
+        "////./UNC/fs/team/../../host/share/h.png",
+        "../../../host/share/e.png",
+    ]
+    markdown = (
+        "![chart](images/chart.png) "
+        + " ".join(f"![x]({image})" for image in elsewhere)
+        + ' <img src="\\\\host\\share\\f.png">\n\n'
+        + "[link](/\\host\\share\\g.md) [notes](////./C:/../UNC/host/share/notes.md)\n"
+    )
+    # The fixture makes preprocess's Path OnWindows.
+    embed = preprocess.ImageEmbedder(preprocess.Path(SHARE, "docs"))
+
+    preprocess.preprocess(markdown, rf"{SHARE}\docs\spec.md", single_file=True, embed=embed)
+
+    assert list(embed.images.values()) == ["Y2hhcnQ="]
+    refused = [*elsewhere[:5], "////host/share/e.png", "\\\\host\\share\\f.png"]
+    assert embed.unembedded == set(refused)
+    assert capsys.readouterr().err.splitlines() == [
+        rf"md-doc-converter: warning: {SHARE}\docs\spec.md: missing image '{elsewhere[-1]}'",
+        *(
+            rf"md-doc-converter: warning: image {image} is not embedded: it is outside {SHARE}\docs"
+            for image in refused
+        ),
     ]

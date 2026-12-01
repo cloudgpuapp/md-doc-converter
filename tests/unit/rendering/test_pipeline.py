@@ -6,6 +6,7 @@ pandoc and the PDF printer, and with `tools`, a toolchain with only the npm pack
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
@@ -14,10 +15,12 @@ import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TextIO, override
 from unittest import mock
 
 import pytest
 
+from md_doc_converter import console as _console
 from md_doc_converter.markdown import preprocess
 from md_doc_converter.markdown.document import READER, MarkdownError
 from md_doc_converter.markdown.file_paths import url_path
@@ -47,13 +50,18 @@ class FakeRenderer:
     Programs that rendering resolves are found at /found/<name>; git, which rendering may also
     find on PATH, is recognized by its name. git reports whether the input is in a work tree,
     and whether it ignores the input. pandoc records the metadata of the prepared document it
-    gets, writes *html*, or fails with status 7; the PDF printer records the HTML it gets and
-    writes a placeholder PDF. Any other command fails the test.
+    gets and writes *html*, or, if *pandoc_fails*, writes *pandoc_errors* to standard error and
+    exits with status 7; the PDF printer records the HTML it gets, writes *printer_errors* to
+    standard error and exits with *printer_status*, having written a placeholder PDF if that is
+    0. Any other command fails the test.
     """
 
     git_work_tree: bool = False
     git_ignored: bool = False
     pandoc_fails: bool = False
+    pandoc_errors: str = ""
+    printer_status: int = 0
+    printer_errors: str = ""
     preparation: preprocess.PreparedDocument = field(
         default_factory=lambda: preprocess.PreparedDocument(
             document(
@@ -93,7 +101,7 @@ class FakeRenderer:
         if command[0] == found("pandoc"):
             self.prepared.append(Path(command[-1]))
             if self.pandoc_fails:
-                raise subprocess.CalledProcessError(7, command)
+                return exited(command, 7, self.pandoc_errors, kwargs)
             prepared = json.loads(self.prepared[-1].read_text(encoding="utf-8"))
             # Rendering may add metadata, such as a title.
             self.metas.append(prepared.pop("meta"))
@@ -112,10 +120,25 @@ class FakeRenderer:
         elif command[:2] == [found("node"), str(render.PDF_PRINTER)]:
             self.printer_commands.append(command)
             self.printed.append(Path(command[-1]).read_bytes().decode("utf-8"))
-            Path(command[command.index("-o") + 1]).write_bytes(b"PDF")
+            if not self.printer_status:
+                Path(command[command.index("-o") + 1]).write_bytes(b"PDF")
+            return exited(command, self.printer_status, self.printer_errors, kwargs)
         else:
             pytest.fail(f"Unexpected command: {command}")
         return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+
+def exited(
+    command: list[str], status: int, errors: str, options: dict[str, object]
+) -> subprocess.CompletedProcess[str]:
+    """What subprocess.run, given *options*, returns or raises for *command*, which wrote
+    *errors* to its standard error, the caller's unless captured, and exited with *status*."""
+    if options.get("stderr") != subprocess.PIPE:
+        sys.stderr.write(errors)
+        errors = ""
+    if options.get("check") and status:
+        raise subprocess.CalledProcessError(status, command, stderr=errors)
+    return subprocess.CompletedProcess(command, status, "", errors)
 
 
 def found(name: str) -> str:
@@ -620,7 +643,7 @@ def test_conversion_failure_leaves_previous_deliverable_and_cleans_scratch(
     destination = tmp_path / "cache.v2 spec.pdf"
     destination.write_text("previous", encoding="utf-8")
     fake.pandoc_fails = True
-    with pytest.raises(subprocess.CalledProcessError):
+    with pytest.raises(render.RenderError, match=r"^pandoc failed with exit status 7$"):
         render.render_markdown(source, FORMAT.PDF, tools=tools)
     assert destination.read_text(encoding="utf-8") == "previous"
     assert sorted(path.name for path in tmp_path.iterdir()) == [
@@ -628,6 +651,123 @@ def test_conversion_failure_leaves_previous_deliverable_and_cleans_scratch(
         "cache.v2 spec.pdf",
     ]
     assert all(not path.exists() for path in fake.prepared)
+
+
+@pytest.mark.parametrize("options", [[], ["-q"]], ids=["normal", "quiet"])
+def test_a_pandoc_failure_says_why_at_every_verbosity(
+    options: list[str],
+    fake: FakeRenderer,
+    tmp_path: Path,
+    source: Path,
+    tools: Toolchain,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def installed() -> Toolchain:
+        return tools
+
+    monkeypatch.setattr(render, "toolchain", installed)
+    monkeypatch.chdir(tmp_path)
+    fake.pandoc_fails = True
+    # A filter may write lines of its own.
+    fake.pandoc_errors = (
+        "[WARNING] Could not fetch resource clip.mp4\n"
+        "written by a filter\n"
+        "[WARNING] Scripting warning at mermaid.lua line 9 column 3: two\n"
+        "  lines\n"
+        "Error running filter mermaid.lua:\n"
+        "mermaid.lua: Mermaid diagram 1 of 1 (flowchart LR) could not be rendered:\n"
+        "\n"
+        "Error: Parse error on line 3:\n"
+        "stack traceback:\n"
+        "\tmermaid.lua:276: in function 'Pandoc'\n"
+    )
+
+    assert render.main([source.name, *options], action="html") == 1
+
+    shown = [
+        f"md-to-html: rendering {source.name}",
+        f"md-to-html: warning: {source.name}: Could not fetch resource clip.mp4",
+        f"md-to-html: warning: {source.name}: written by a filter",
+        (
+            f"md-to-html: warning: {source.name}: "
+            "Scripting warning at mermaid.lua line 9 column 3: two lines"
+        ),
+    ]
+    assert capsys.readouterr().err.splitlines() == [
+        *([] if options else shown),
+        "md-to-html: error: pandoc failed with exit status 7:",
+        "  Error running filter mermaid.lua:",
+        "  mermaid.lua: Mermaid diagram 1 of 1 (flowchart LR) could not be rendered:",
+        "  Error: Parse error on line 3:",
+        "  stack traceback: mermaid.lua:276: in function 'Pandoc'",
+    ]
+
+
+TIMED_OUT = (
+    "print-pdf: Navigation timeout of 1000 ms exceeded",
+    "print-pdf: a browser step exceeded 1 second; raise --pdf-timeout",
+)
+
+
+@pytest.mark.parametrize(
+    ("status", "messages", "shown"),
+    [
+        pytest.param(
+            1,
+            TIMED_OUT,
+            [
+                "md-to-pdf: error: node failed with exit status 1:",
+                *(f"  {message}" for message in TIMED_OUT),
+            ],
+            id="failed",
+        ),
+        pytest.param(
+            0,
+            ("(node:4242) Warning: a made-up warning",),
+            ["md-to-pdf: warning: (node:4242) Warning: a made-up warning"],
+            id="printed",
+        ),
+    ],
+)
+def test_on_a_terminal_the_pdf_printers_messages_are_lines_of_their_own(
+    status: int,
+    messages: tuple[str, ...],
+    shown: list[str],
+    fake: FakeRenderer,
+    tmp_path: Path,
+    source: Path,
+    tools: Toolchain,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Terminal(io.StringIO):
+        """Standard error on a terminal."""
+
+        @override
+        def isatty(self) -> bool:
+            return True
+
+    def installed() -> Toolchain:
+        return tools
+
+    def acts_on_escape_codes(_stream: TextIO) -> bool:
+        return True
+
+    terminal = Terminal()
+    monkeypatch.setattr(sys, "stderr", terminal)
+    monkeypatch.setattr(_console, "_acts_on_escape_codes", acts_on_escape_codes)
+    monkeypatch.setenv("TERM", "xterm")
+    monkeypatch.setenv("NO_COLOR", "1")
+    monkeypatch.setattr(render, "toolchain", installed)
+    monkeypatch.chdir(tmp_path)
+    fake.printer_status = status
+    fake.printer_errors = "".join(f"{message}\n" for message in messages)
+
+    assert render.main([source.name], action="pdf") == status
+
+    # Each line as the terminal shows it, once the status written over it last was cleared.
+    lines = [line.rsplit("\r\033[K", 1)[-1] for line in terminal.getvalue().split("\n")]
+    assert lines == [f"md-to-pdf: rendering {source.name}", *shown, ""]
 
 
 @pytest.mark.usefixtures("source")
@@ -713,7 +853,7 @@ def test_intermediates_are_kept_on_request_even_when_rendering_fails(
 
     failed = tmp_path / "failed"
     fake.pandoc_fails = True
-    with pytest.raises(subprocess.CalledProcessError):
+    with pytest.raises(render.RenderError, match=r"^pandoc failed"):
         render.render_markdown(
             source, FORMAT.HTML, options=Options(keep_intermediates=failed), tools=tools
         )
