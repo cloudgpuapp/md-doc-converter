@@ -186,6 +186,12 @@ def validate_outputs(
                     f"Broken retained local link in {page}: {target}",
                 )
                 continue
+            parsed = _reference.split_uri(target)
+            if parsed.scheme or parsed.path.startswith("/"):
+                issue(
+                    "a local link works only on this computer",
+                    f"Link to an absolute path in {page}: {target}",
+                )
             if not fragment:
                 continue
             if destination not in external_cache:
