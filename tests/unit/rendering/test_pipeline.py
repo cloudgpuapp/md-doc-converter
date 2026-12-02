@@ -22,7 +22,7 @@ import pytest
 
 from md_doc_converter import console as _console
 from md_doc_converter.markdown import preprocess
-from md_doc_converter.markdown.document import READER, MarkdownError
+from md_doc_converter.markdown.document import READER, MarkdownDocument, MarkdownError
 from md_doc_converter.markdown.file_paths import url_path
 from md_doc_converter.markdown.headings import HeadingError
 from md_doc_converter.pandoc import JSONValue
@@ -463,6 +463,21 @@ def test_the_title_is_the_level_1_heading_that_the_document_opens_with(
         given,
         {},
     ]
+
+
+@pytest.mark.parametrize(
+    "heading",
+    [
+        pytest.param("# The [main]{.underline} unit", id="underline-class"),
+        pytest.param('# The <span class="underline">main</span> unit', id="underline-span"),
+    ],
+)
+def test_the_title_keeps_underlined_words(heading: str, pandoc: str) -> None:
+    document = MarkdownDocument(f"{heading}\n", pandoc=pandoc).ast
+
+    assert render.titled(document)["meta"] == {
+        "pagetitle": {"t": "MetaString", "c": "The main unit"}
+    }
 
 
 def test_embedded_image_data_goes_into_the_html_after_pandoc(
@@ -1068,6 +1083,33 @@ def test_an_escaped_pipe_in_table_code_renders_as_gfm_shows_it(pandoc: str) -> N
     )
     assert "<code>a|b</code>" in result.stdout
     assert "<code>c\\|d</code>" in result.stdout
+
+
+def test_an_escaped_pipe_in_table_math_reads_as_pandocs_gfm_reader_reads_it(pandoc: str) -> None:
+    defaults, reader = pandoc_defaults()
+    source = (
+        "| Error | Bound |\n| --- | --- |\n| e | $\\|e\\| < 1$, $`\\|x\\|`$ and $$\\|d\\|$$ |\n\n"
+        "Outside a table, $\\|v\\|$ is a norm.\n"
+    )
+
+    def read(*options: str) -> object:
+        result = subprocess.run(
+            [pandoc, *options, "--to=json"],
+            input=source,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return json.loads(result.stdout)
+
+    ours = read(
+        f"--from={reader}",
+        f"--lua-filter={asset_path('table-code-pipes.lua')}",
+        f"--lua-filter={asset_path('gfm-math.lua')}",
+    )
+    assert elements(ours, "Math") == elements(read("--from=gfm"), "Math")
+    # Before gfm-math.lua reads math code.
+    assert defaults.index("table-code-pipes.lua") < defaults.index("gfm-math.lua")
 
 
 def elements(node: object, tag: str) -> list[object]:

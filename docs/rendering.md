@@ -95,6 +95,7 @@ error.
 Rendering reads Markdown with Pandoc, and prepares it so that Pandoc reads it
 as GitHub shows it:
 
+- Text shows as typed: `--`, `...` and straight quotes stay as they are.
 - Heading IDs are GitHub's, the same that Word conversion writes. In a folder,
   links between files lead to the right heading of the combined document, even
   among repeated headings. A link can also lead to an HTML anchor, such as
@@ -106,10 +107,10 @@ as GitHub shows it:
 - A code block's language is the first word of its info string, so
   `` ```python title="x.py" `` opens a Python code block.
 - GitHub's math syntax works; see [Math](#math).
-- In a table cell, an escaped pipe in code, `` `a\|b` ``, is a pipe. A
-  block-level HTML tag such as `<ul>` in a cell is reported with its line,
-  because Pandoc drops the rest of the cell; write the cell's lines with
-  `<br>`, or make the table HTML.
+- In a table cell, an escaped pipe in code or math, such as `` `a\|b` `` or
+  `$\|e\|$`, is a pipe. A block-level HTML tag such as `<ul>` in a cell is
+  reported with its line, because Pandoc drops the rest of the cell; write the
+  cell's lines with `<br>`, or make the table HTML.
 - Azure DevOps Wiki's `[[_TOC_]]` and `[[_TOSP_]]` macro lines are dropped.
 - HTML comments are left out of the HTML, as GitHub and Azure DevOps leave them
   out of their pages.

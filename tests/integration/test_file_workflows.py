@@ -33,8 +33,8 @@ EMBEDDED = "data:image/png;base64," + base64.b64encode(PNG).decode("ascii")
 
 
 def test_words_quotes_reach_the_html_as_the_author_typed_them(tmp_path: Path, pandoc: str) -> None:
-    # Pandoc reads the prepared document as parsed; written back to Markdown, the left quote of
-    # "Set to \u20181\u20191:" would read back as a right one.
+    # Written back to Markdown and read again with smart punctuation, the left quote of
+    # "Set to \u20181\u20191:" would become a right one.
     text = "Set to \u20181\u20191: on."
     source = tmp_path / "input.md"
     source.write_text(f"# Bits\n\n{text} See [bits](#bits).\n", encoding="utf-8")
@@ -105,6 +105,28 @@ def test_gitignored_sibling_title_files_are_not_collected(tmp_path: Path, pandoc
 
     prepared = prepare_markdown(docs, respect_gitignore=True)
     assert documents.markdown(pandoc, prepared.document) == "# Included page\n"
+
+
+def test_the_title_page_of_a_git_ignored_folder_is_an_ordinary_page(
+    tmp_path: Path, pandoc: str
+) -> None:
+    # An Azure DevOps Wiki's topic.md beside topic/, of which Git ignores only the folder.
+    docs = tmp_path / "docs"
+    (docs / "topic").mkdir(parents=True)
+    (tmp_path / ".gitignore").write_text("docs/topic/\n", encoding="utf-8")
+    for page, title in ((docs / "overview.md", "Overview"), (docs / "topic.md", "Topic")):
+        page.write_text(f"# {title}\n", encoding="utf-8")
+    (docs / "topic" / "scratch.md").write_text("# Scratch\n", encoding="utf-8")
+    subprocess.run(["git", "init", "--quiet"], cwd=tmp_path, check=True, capture_output=True)
+
+    console = Console("md-to-html", "verbose", stream=(stream := io.StringIO()))
+    with activated(console):
+        prepared = prepare_markdown(docs, respect_gitignore=True)
+
+    assert documents.markdown(pandoc, prepared.document) == "# Overview\n\n# Topic\n"
+    assert [line for line in stream.getvalue().splitlines() if "skipping" in line] == [
+        f"md-to-html: skipping {shown(docs / 'topic')}, which Git ignores"
+    ]
 
 
 def test_verbose_names_each_file_that_git_ignore_rules_skip_once(tmp_path: Path) -> None:

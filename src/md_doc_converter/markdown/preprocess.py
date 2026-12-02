@@ -220,37 +220,28 @@ def trim_fence_info_strings(text: str, source_path: str | None, stats: Counter[s
 
 
 def strip_ado_macros(text: str, source_path: str | None, stats: Counter[str]) -> str:
-    """Remove Azure DevOps wiki macro lines such as [[_TOC_]] and [[_TOSP_]].
+    """Remove Azure DevOps wiki macro lines such as [[_TOC_]] and [[_TOSP_]], outside code.
 
-    Each leaves an empty line, so the lines after it keep their numbers, and code keeps its
-    blank lines.
+    Each leaves an empty line, so the lines after it keep their numbers.
     """
-    text, removed = re.subn(r"^\[\[_(?:TOC|TOSP)_\]\][ \t]*$", "", text, flags=re.MULTILINE)
-    if removed:
-        stats["macros removed"] += removed
-    return text
+
+    def _strip(prose: str) -> str:
+        prose, removed = re.subn(r"^\[\[_(?:TOC|TOSP)_\]\][ \t]*$", "", prose, flags=re.MULTILINE)
+        if removed:
+            stats["macros removed"] += removed
+        return prose
+
+    return transform_outside_code(text, _strip)
 
 
 def escape_bit_ranges(text: str, source_path: str | None, stats: Counter[str]) -> str:
-    r"""Defuse accidental link reference definitions formed by bit notation.
+    r"""Escape the brackets of bit notation that would define a link reference, such as
+    [1:0]: Mode.
 
-    Hardware docs use ``[N]`` / ``[N:M]`` notation heavily (e.g. ``[31:0]``).
-    Pandoc turns *every* ``[N]`` into a reference link if a matching link
-    reference definition exists anywhere in the document, and such a definition
-    is easily formed by accident: a bullet written ``* [1:0]: FIELD[1:0]`` (a
-    literal bit-field description) parses as a definition of label ``1:0`` and
-    then linkifies every ``[1:0]`` in the whole document (rendering each as a
-    blue link to ``FIELD[1:0]``).
-
-    A link reference definition must *begin a block*, so only the ``[N]`` that
-    starts a line, list item, or blockquote and is immediately followed by ``:``
-    can create one. Pandoc also reads the text that starts a block-level HTML
-    element as Markdown, so ``<td>[1:0]: Mode</td>`` in a raw HTML table defines
-    one too, although GFM shows that cell as written. Escaping just those brackets
-    defuses the definition:
-    ``\[1:0\]`` renders identically to ``[1:0]`` but no longer registers a
-    definition, so the many ``[N]`` *uses* -- including any inside code -- render
-    as the literal bit notation the author intended and are left untouched.
+    Such a line, list item or block quote defines the label 1:0, and Pandoc then links every
+    [1:0] in the document. So does the text that starts a block-level HTML element, such as
+    <td>[1:0]: Mode</td>, which Pandoc reads as Markdown. \[1:0\] shows the same text and
+    defines nothing. Code, which would show the backslashes, is left as it is.
     """
 
     def _sub(m: re.Match[str]) -> str:
@@ -282,20 +273,13 @@ def escape_bit_ranges(text: str, source_path: str | None, stats: Counter[str]) -
 def warn_broken_images(
     document: MarkdownDocument, source_path: str | None, stats: Counter[str]
 ) -> None:
-    """Warn about broken image references (a read-only check; text is unchanged).
+    """Warn, once each, about the images whose local file is missing, and those whose data URI
+    holds no data, which render blank, such as the data:image/x-emf;base64... that MarkItDown
+    writes for an image. Data that is not base64, such as an SVG image's URL-encoded text, is
+    reported only when it is empty.
 
-    Covers two image failure modes, reporting each once on stderr so they surface
-    without failing the build:
-
-    * **Missing local files** -- inline/reference images and ``<img src="path">``
-      targets whose decoded file path cannot be found. Remote URLs, ``data:``
-      URIs and fragment-only targets are ignored.
-    * **Empty placeholder data URIs** -- ``![alt](data:image/...)`` whose base64
-      payload is empty or truncated (e.g. ``data:image/x-emf;base64...``, which
-      MarkItDown writes in place of an image), which render blank.
-
-    Runs before :func:`resolve_relative_paths`, so local paths are still
-    relative to *source_path*'s directory.
+    It runs before resolve_relative_paths, so local paths are still relative to *source_path*'s
+    folder.
     """
     source_dir = Path(source_path).parent if source_path else Path()
     warned_files: set[str] = set()
@@ -319,9 +303,13 @@ def warn_broken_images(
             )
 
     def _check_placeholder(uri: str) -> None:
-        _head, sep, data = uri.partition(",")
-        if sep and re.fullmatch(r"[A-Za-z0-9+/=\s]{8,}", data.strip()):
-            return  # has a real base64 payload
+        header, sep, data = uri.partition(",")
+        if header.casefold().endswith(";base64"):
+            has_data = re.fullmatch(r"[A-Za-z0-9+/=\s]{8,}", data.strip()) is not None
+        else:
+            has_data = bool(data.strip())
+        if sep and has_data:
+            return
         fmt_match = re.match(r"data:image/([a-z0-9.+-]+)", uri, re.IGNORECASE)
         fmt = fmt_match.group(1).lower() if fmt_match else "?"
         if uri in warned_placeholders:
@@ -367,24 +355,16 @@ def warn_missing_anchors(
 
 
 def warn_undefined_references(text: str, source_path: str | None, stats: Counter[str]) -> str:
-    """Warn about reference-style links/images with undefined labels (a read-only check).
+    """Warn about full and collapsed reference links and images, [text][label], [label][] and
+    ![text][label], whose label has no definition, so that they render as literal text; each
+    label once.
 
-    Recovers the useful part of markdownlint's MD052 (disabled for these docs)
-    without its bit-notation false positives. Flags the reference forms whose
-    ``][`` structure is an unambiguous reference intent -- full ``[text][label]``,
-    collapsed ``[label][]``, and reference images ``![text][label]`` -- when
-    *label* has no matching ``[label]: url`` definition, so the token renders as
-    literal text. Each undefined label is reported once on stderr.
-
-    Numeric and bit-range labels (``[1][15:0]``, ``[7:0]``) are skipped: they are
-    hardware bit-slice notation, not references, and are why MD052 was disabled.
-    Shortcut references ``[label]`` (bare single brackets) are intentionally not
-    flagged -- they collide with the many non-link uses of ``[...]`` in these
-    docs. Inline links ``[text](url)`` (``](`` not ``][``) are never matched.
+    Code is not read, for references or definitions. Bit notation, such as [1][15:0], and
+    shortcut references, [label], which other bracketed text resembles, are not checked.
     """
 
     def _norm(label: str) -> str:
-        # Reference labels are case-insensitive and whitespace-normalised.
+        # Reference labels are case-insensitive and whitespace-normalized.
         return re.sub(r"\s+", " ", label.strip()).casefold()
 
     # Collect defined link reference labels: ``[label]: url``.
@@ -641,7 +621,7 @@ def collect_directory(
                     _leave_out(directory / e)
 
         if order_file.is_file():
-            lines = order_file.read_text(encoding="utf-8").splitlines()
+            lines = order_file.read_text(encoding="utf-8-sig").splitlines()
             order = [line.strip() for line in lines if line.strip()]
             # Build lookup: stem -> actual entry name. A directory owns its stem
             # so a same-stem title page (topic.md beside topic/) stays with it.
@@ -653,7 +633,7 @@ def collect_directory(
             ordered = []
             seen = set()
             for stem in order:
-                if stem in stem_map:
+                if stem in stem_map and stem_map[stem] not in seen:
                     ordered.append(stem_map[stem])
                     seen.add(stem_map[stem])
             # Append remaining entries not in .order
@@ -663,10 +643,10 @@ def collect_directory(
         return sorted(entries)
 
     def _read_md(file_path: Path) -> _CollectedMarkdown:
-        """Read a markdown file and run all transforms."""
+        """Read a Markdown file and run all transforms."""
         active().status(f"preparing {shown(file_path)}")
         active().detail(f"reading {shown(file_path)}")
-        content = file_path.read_text(encoding="utf-8")
+        content = file_path.read_text(encoding="utf-8-sig")
         document = _prepare_document(content, source_path=str(file_path), stats=stats, embed=embed)
         # Windows names a file in any case, so links find it whatever case they spell.
         return _CollectedMarkdown(os.path.normcase(os.path.normpath(file_path)), document)
@@ -677,20 +657,19 @@ def collect_directory(
         """Recursively collect Markdown content from *directory*.
 
         If *title_content* is provided, it is used as the title page.
-        Otherwise, a directory without a ``.order`` file uses its first
-        file as the title page; a ``.order`` file keeps its listed order.
         """
         explicit_order = (directory / ".order").is_file()
         parts: list[_CollectedMarkdown] = []
+        entries = _ordered_entries(directory)
 
-        for entry in _ordered_entries(directory):
+        for entry in entries:
             if entry.startswith("."):
                 continue
             full_path = directory / entry
             if full_path.is_dir():
                 sibling_md = directory / f"{entry}.md"
                 sub_title: _CollectedMarkdown | None = None
-                if sibling_md.is_file() and not _is_ignored(sibling_md) and _inside(sibling_md):
+                if sibling_md.name in entries and sibling_md.is_file() and _inside(sibling_md):
                     sub_title = _read_md(sibling_md)
                 if _first_reading(full_path):
                     parts.extend(_collect(full_path, sub_title))
@@ -699,7 +678,7 @@ def collect_directory(
                     parts.append(sub_title)
             elif full_path.is_file() and entry.lower().endswith(".md"):
                 stem = entry.removesuffix(".md") if entry.lower().endswith(".md") else entry
-                if (directory / stem).is_dir() or not _inside(full_path):
+                if (stem in entries and (directory / stem).is_dir()) or not _inside(full_path):
                     continue
                 if title_content is None and not (explicit_order and parts):
                     title_content = _read_md(full_path)
@@ -1055,7 +1034,7 @@ def prepare_markdown(
         )
         print_stats(stats)
     else:
-        text = source.read_text(encoding="utf-8")
+        text = source.read_text(encoding="utf-8-sig")
         document = preprocess(
             text, source_path=str(source), stats=stats, single_file=True, embed=embed
         )
