@@ -43,6 +43,26 @@ def test_compact_spacing_preserves_escaped_pipes_and_empty_cells() -> None:
     assert _tables.compact_table_row(r"|  A \| B  |    |") == r"| A \| B | |"
 
 
+@pytest.mark.parametrize(
+    ("rows", "expected"),
+    [
+        pytest.param(
+            "<tr><td>Folder</td><td>Use</td><td>Owner</td></tr>"
+            "<tr><td>C:\\Temp\\</td><td>scratch</td><td>ops</td></tr>",
+            "| Folder | Use | Owner |\n| --- | --- | --- |\n| C:\\\\Temp\\\\ | scratch | ops |\n",
+            id="body-cell",
+        ),
+        pytest.param(
+            "<tr><td>Root\\</td><td>Use</td></tr><tr><td>a</td><td>b</td></tr>",
+            "| Root\\\\ | Use |\n| --- | --- |\n| a | b |\n",
+            id="header-cell",
+        ),
+    ],
+)
+def test_a_cell_that_ends_in_a_backslash_keeps_its_row(rows: str, expected: str) -> None:
+    assert pipe_table(f"<table>{rows}</table>") == expected
+
+
 def test_a_blank_header_row_keeps_the_table_html() -> None:
     rendered = _tables.render_source_table(
         html_table(
@@ -207,6 +227,16 @@ def test_the_only_row_keeps_its_lines() -> None:
     )
 
 
+def test_a_list_in_the_header_becomes_spaces() -> None:
+    assert (
+        pipe_table(
+            "<table><thead><tr><th><p>Modes</p><ul><li>Off</li><li>On<br />\nlater</li></ul></th>"
+            "<th>Value</th></tr></thead><tbody><tr><td>a</td><td>1</td></tr></tbody></table>"
+        )
+        == "| Modes • Off • On later | Value |\n| --- | --- |\n| a | 1 |\n"
+    )
+
+
 def test_inline_code_uses_markdown_and_preserves_pipes_and_backticks(pandoc: str) -> None:
     source = (
         "<table><tbody><tr><td>Code</td></tr>"
@@ -234,6 +264,24 @@ def test_structural_fallback_reports_reason_and_discards_widths() -> None:
     assert "colgroup" not in rendered.text
     assert "align" not in rendered.text
     assert "style" not in rendered.text
+
+
+def test_a_blank_line_in_html_does_not_end_it() -> None:
+    rendered = _tables.render_source_table(
+        html_table(
+            '<table><tr><td colspan="2"><pre><code>a\n\nb\n    \nc</code></pre></td></tr></table>'
+        )
+    )
+    assert "<pre><code>a\n&#10;b\n    &#10;c</code></pre>" in rendered.text
+
+
+def test_a_note_reference_and_a_colon_that_start_a_cell_stay_html() -> None:
+    rendered = _tables.render_source_table(
+        html_table('<table><tr><td colspan="2">NOTE1X: text</td></tr></table>'),
+        re.compile(r"NOTE(\d+)X"),
+    )
+    assert '<td colspan="2">NOTE1X: text</td>' in rendered.text
+    assert rendered.notes == (("NOTE1X", 1),)
 
 
 def _omit(markup: str) -> tuple[str, int]:
@@ -340,6 +388,14 @@ def test_sub_sup_mark_and_u_stay_tags_in_a_markdown_table(pandoc: str) -> None:
     )
     tree = _reference.pandoc_html(rendered.text, pandoc)
     assert "".join(next(tree.iter("u")).itertext()) == "a|b *c*"
+
+
+def test_two_tildes_in_a_cell_read_back_as_text(pandoc: str) -> None:
+    rendered = _render_cell("~~old~~")
+    assert rendered.markdown
+    tree = _reference.pandoc_html(rendered.text, pandoc)
+    assert not list(tree.iter("del"))
+    assert "~~old~~" in "".join(tree.itertext())
 
 
 @pytest.mark.parametrize(

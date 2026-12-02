@@ -150,6 +150,9 @@ bookmark, and the figure's alt text is its caption's title.
 
 - Footnotes and endnotes become footnotes, `[^1]`, numbered in order and
   defined at the end of the Markdown.
+- A note that a table which stays HTML refers to is a footnote too, except
+  where Markdown cannot hold the paragraph that refers to it, such as a heading:
+  there, the reference is a letter, and the note follows the table (reported).
 - GitHub, GitLab and `md-to-html` show them; VS Code's Markdown preview needs
   the [Markdown Footnotes](https://marketplace.visualstudio.com/items?itemName=bierner.markdown-footnotes)
   extension.

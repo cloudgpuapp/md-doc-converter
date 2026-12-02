@@ -95,7 +95,10 @@ def _tree_markdown(
     tables = _tables.TableCounts()
     _phase(report, "converting tables")
     with _diagnostics.transform(report, "tables"):
-        tables = _tables.render_tables([blocks, *notes.contents], pandoc, api, math, report)
+        tables = _tables.render_tables(
+            [blocks, *notes.contents], pandoc, api, math, report, notes.pattern
+        )
+    _transforms.notes_after_tables(blocks, notes, tables.notes_after)
     _transforms.define_notes(blocks, notes, pandoc, api, math)
     _phase(report, "writing Markdown")
     markdown = _tree.write(tree, pandoc, _tree.gfm_writer(math), "Writing Markdown")
@@ -158,6 +161,8 @@ def _convert_in_work(
         with _diagnostics.transform(report, "cleanup"):
             markdown, removed = _normalization.drop_unneeded_escapes(markdown, pandoc)
             report.applied("cleanup", "unneeded escape(s) removed", removed)
+            markdown, escaped = _normalization.escape_tilde_runs(markdown)
+            report.applied("cleanup", "tilde run(s) escaped", escaped)
         _phase(report, "checking the Markdown")
         with _diagnostics.transform(report, "checks"):
             issues = _validation.validate_outputs(

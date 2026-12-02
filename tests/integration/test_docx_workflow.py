@@ -36,6 +36,7 @@ from md_doc_converter.converters.docx import reference as _reference
 from md_doc_converter.converters.docx import tables as _tables
 from md_doc_converter.converters.docx import tree as _tree
 from md_doc_converter.converters.docx import validation as _validation
+from tests.support import documents
 from tests.support.docx import (
     PNG,
     SVG,
@@ -1998,6 +1999,42 @@ def test_equations_are_written_in_the_chosen_syntax(
     assert f"[^1]: See {inline}\n" in page
 
 
+@pytest.mark.parametrize(
+    ("math", "absolute", "norm"),
+    [
+        pytest.param("github", r"$`\|x\|`$", r"$`\\| x\\|`$", id="github"),
+        pytest.param("dollars", r"$\|x\|$", r"$\\| x\\|$", id="dollars"),
+    ],
+)
+def test_pipes_in_an_equation_in_a_table_cell_are_escaped(
+    math: Literal["github", "dollars"], absolute: str, norm: str, source: Path
+) -> None:
+    # The TeX of ‖x‖ is \| x\|. GFM takes the backslash off each pipe in a cell before it reads
+    # the equation.
+    def equation(text: str) -> ET.Element:
+        formula = ET.Element(M + "oMath")
+        ET.SubElement(ET.SubElement(formula, M + "r"), M + "t").text = text
+        result = ET.Element(W + "p")
+        result.append(formula)
+        return result
+
+    write_docx(
+        source,
+        [
+            paragraph("Section", "Heading1"),
+            table(
+                row(cell("Name"), cell("Value"), cell("Unit")),
+                row(cell("a"), cell(equation("|x|")), cell("mm")),
+                row(cell("b"), cell(equation("\u2016x\u2016")), cell("m")),
+                columns=3,
+            ),
+        ],
+    )
+    _pipeline.convert_docx(source, math=math)
+    page = source.with_suffix(".md").read_text(encoding="utf-8")
+    assert f"| a | {absolute} | mm |\n| b | {norm} | m |\n" in page
+
+
 def test_equation_text_that_pandoc_cannot_read_back_is_kept_without_a_warning(
     convert: Converter,
 ) -> None:
@@ -2183,6 +2220,32 @@ def test_screen_tips_become_link_titles_and_double_strikethrough_is_struck(
     assert (
         result == '[Spec site](https://example.test/spec "Opens the \\"specification\\"")\n\n'
         "~~double~~ and ~~single~~\n"
+    )
+
+
+def test_pipes_in_the_link_title_or_address_in_a_table_cell_are_escaped(
+    convert: Converter,
+) -> None:
+    tipped = hyperlink("Spec", relation="site")
+    link = tipped.find(W + "hyperlink")
+    assert link is not None
+    link.set(W + "tooltip", "Read | write")
+    result, _stats = convert(
+        [
+            table(
+                row(cell("Name"), cell("Link"), cell("Note")),
+                row(cell("a"), cell(tipped), cell("x")),
+                row(cell("b"), cell("See https://example.test/q?fields=a|b now"), cell("y")),
+                columns=3,
+            )
+        ],
+        relations=(("site", "hyperlink", "https://example.test/spec", "External"),),
+    )
+    assert result == (
+        "| Name | Link | Note |\n| --- | --- | --- |\n"
+        '| a | [Spec](https://example.test/spec "Read \\| write") | x |\n'
+        "| b | See [https://example.test/q?fields=a\\|b](https://example.test/q?fields=a%7Cb) "
+        "now | y |\n"
     )
 
 
@@ -2377,6 +2440,78 @@ def test_footnotes_are_numbered_in_order_and_defined_at_the_end(convert: Convert
         "# One\n\nText[^1]\n\n| Cell[^2] | x |\n| --- | --- |\n| a | b |\n\n"
         "# Two\n\nMore[^3]\n\n[^1]: First note\n\n[^2]: Cell note\n\n[^3]: Second note\n"
     )
+
+
+def _noted(content: ET.Element, number: int) -> ET.Element:
+    """The paragraph *content*, ending in a reference to footnote *number*."""
+    ET.SubElement(ET.SubElement(content, W + "r"), W + "footnoteReference", {W + "id": str(number)})
+    return content
+
+
+def _footnotes(*texts: str) -> dict[str, bytes]:
+    """A footnotes part with a note of each of *texts*, numbered from 1."""
+    notes = ET.Element(W + "footnotes")
+    for number, text in enumerate(texts, 1):
+        ET.SubElement(notes, W + "footnote", {W + "id": str(number)}).append(paragraph(text))
+    return {"word/footnotes.xml": _ooxml.word_xml_bytes(notes)}
+
+
+def test_a_footnote_in_a_table_that_stays_html_is_a_footnote(
+    convert: Converter, pandoc: str
+) -> None:
+    # The merged cell keeps the table HTML.
+    result, _stats = convert(
+        [
+            table(
+                row(cell("Merged", colspan=2)),
+                row(
+                    cell(_noted(paragraph("Cell"), 1)),
+                    cell(_noted(numbered("Item"), 2), numbered("Other")),
+                ),
+            ),
+            _noted(paragraph("Body"), 3),
+        ],
+        relations=(("notes", "footnotes", "footnotes.xml", "Internal"),),
+        extras={
+            **_footnotes("Cell note", "Item note", "Body note"),
+            "word/numbering.xml": numbering_xml("bullet", 1),
+        },
+    )
+    assert result == (
+        '<table>\n<tbody>\n<tr>\n<td colspan="2">Merged</td>\n</tr>\n<tr>\n<td>\n\nCell[^1]\n\n'
+        "</td>\n<td><ul>\n<li>\n\nItem[^2]\n\n</li>\n<li><p>Other</p></li>\n</ul></td>\n</tr>\n"
+        "</tbody>\n</table>\n\nBody[^3]\n\n[^1]: Cell note\n\n[^2]: Item note\n\n[^3]: Body note\n"
+    )
+    page = _reference.parse_html(documents.convert(pandoc, result, "html5"))
+    references = [link.get("href") for link in page.iter("a") if link.get("role") == "doc-noteref"]
+    notes = [next(item.iter("p")).text for item in page.iter("li") if item.get("id")]
+    assert references == ["#fn1", "#fn2", "#fn3"]
+    assert notes == ["Cell note", "Item note", "Body note"]
+
+
+def test_a_footnote_in_a_heading_in_a_table_follows_the_table(convert: Converter) -> None:
+    result, report, warnings = convert.reported(
+        [
+            table(
+                row(
+                    cell(_noted(paragraph("Scope", "Heading2"), 1)),
+                    cell(_noted(paragraph("Range", "Heading2"), 2)),
+                ),
+                row(cell("x"), cell("y")),
+            ),
+            _noted(paragraph("Body"), 3),
+        ],
+        relations=(("notes", "footnotes", "footnotes.xml", "Internal"),),
+        extras=_footnotes("Scope note", "Range note", "Body note"),
+    )
+    assert result == (
+        "<table>\n<tbody>\n<tr>\n<td><h2>Scope<sup>a</sup></h2></td>\n"
+        "<td><h2>Range<sup>b</sup></h2></td>\n</tr>\n<tr>\n<td>x</td>\n<td>y</td>\n</tr>\n"
+        "</tbody>\n</table>\n\n<sup>a</sup> Scope note\n\n<sup>b</sup> Range note\n\n"
+        "Body[^1]\n\n[^1]: Body note\n"
+    )
+    assert "Table 1 remains HTML: footnote 1 written after it, as a" in warnings
+    assert report.sections[_tables.NOTE_AFTER_TABLE] == "markdown"
 
 
 def test_bookmark_on_an_empty_heading_goes_to_the_heading_after_it(convert: Converter) -> None:
@@ -3444,6 +3579,27 @@ def test_unicode_spaces_become_spaces_except_an_indent(convert: Converter) -> No
     assert report.status("checks") == "applied", warnings
 
 
+def test_no_break_spaces_that_indent_a_line_in_a_table_cell_stay(convert: Converter) -> None:
+    indent = "\u00a0" * 4
+    broken = paragraph_of(_ooxml.word_run("Line"))
+    ET.SubElement(ET.SubElement(broken, W + "r"), W + "br")
+    broken.append(_ooxml.word_run(indent + "indented"))
+    result, _stats = convert(
+        [
+            table(
+                row(cell("Name"), cell("Value", indent + "unit")),
+                row(cell(indent + "first"), cell(broken)),
+                row(cell("Top", indent + "second"), cell("x")),
+            )
+        ]
+    )
+    assert result == (
+        "| Name | Value unit |\n| --- | --- |\n"
+        f"| {indent}first | Line<br>{indent}indented |\n"
+        f"| Top<br>{indent}second | x |\n"
+    )
+
+
 def test_symbol_font_arrows_become_arrows_that_every_font_has(convert: Converter) -> None:
     # Pandoc reads Wingdings' arrows as Supplemental Arrows-C characters, which few fonts have.
     def arrow(before: str, symbol: str, after: str) -> ET.Element:
@@ -3811,6 +3967,20 @@ def test_literal_word_placeholders_entities_and_tables_keep_their_text(
     assert not list(parsed.iter("blockquote"))
     assert _validation.collect_references(parsed).links == ["#mode-copy"]
     assert "".join(next(parsed.iter("h3")).itertext()) == "<Mode> &copy;."
+
+
+def test_two_tildes_typed_in_a_paragraph_or_a_cell_stay_text_on_github(
+    convert: Converter,
+) -> None:
+    # Pandoc writes ~~ as \~~, whose second tilde GitHub reads as strikethrough.
+    result, _stats = convert(
+        [
+            paragraph("Use ~~old~~ here."),
+            table(row(cell("Header"), header=True), row(cell("~~old~~")), columns=1),
+        ]
+    )
+    assert result.count(r"\~\~old\~\~") == 2
+    assert r"\~~" not in result
 
 
 def test_urls_as_link_text_stay_one_link(convert: Converter, pandoc: str) -> None:

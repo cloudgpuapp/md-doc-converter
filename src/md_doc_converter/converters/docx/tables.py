@@ -311,7 +311,9 @@ def split_table_row(line: str) -> list[str] | None:
             current = []
         else:
             current.append(character)
-        escaped = not escaped if character == "\\" else False
+        # GFM keeps a pipe after a backslash in the cell, even after another backslash: a
+        # cell writes TeX's \| as \\|.
+        escaped = character == "\\"
     cells.append("".join(current))
     return cells
 
@@ -320,12 +322,17 @@ def compact_table_row(line: str) -> str:
     cells = split_table_row(line)
     if cells is None:
         return line
-    return "|" + "|".join(f" {cell.strip()} " if cell.strip() else " " for cell in cells) + "|"
+    # Only spaces go: the no-break spaces that indent a cell's first line stay.
+    trimmed = [cell.strip(" ") for cell in cells]
+    return "|" + "|".join(f" {cell} " if cell else " " for cell in trimmed) + "|"
 
 
 def _table_text(value: str | None) -> str:
-    text = re.sub(r"\s+", " ", value or "")
-    return re.sub(r"([\\`*_\[\]|])", r"\\\1", html.escape(text, quote=False))
+    # Whitespace becomes single spaces, except the no-break spaces that indent a line.
+    text = re.sub(r"[^\S\u00a0]+", " ", value or "")
+    escaped = re.sub(r"([\\`*_\[\]|])", r"\\\1", html.escape(text, quote=False))
+    # Pandoc reads two tildes or more in a row as strikethrough, and writes one unescaped.
+    return re.sub(r"~(?=~)|(?<=~)~", r"\\~", escaped)
 
 
 # Emphasis tags, and the Markdown delimiters and HTML tag that write them.
@@ -348,18 +355,17 @@ def table_inline(
     open_delimiters: frozenset[str] = frozenset(),
 ) -> str | None:
     """Markdown for *node*, or None when it needs HTML; in a *header* cell, a line break,
-    which Word authors use to narrow a column, is a space, so that the renderer wraps it.
+    which Word authors use to narrow a column, is a space, so that the renderer wraps it. In
+    a pipe-table cell, *table_cell*, pipes are escaped, even in code spans and link titles.
 
     *edges* are the characters written around the node's content, None at a line's start or
     end, and *open_delimiters* the emphasis delimiters open around it: emphasis that Markdown
     would not read as such there is written in HTML, as in prose (see transforms).
     """
     if node.tag == "br":
-        if header:
-            return " "
-        # A pipe-table cell needs HTML for a line break; elsewhere, such as in link text
-        # or a caption, a space keeps the text on one line.
-        return "<br>" if table_cell else " "
+        # Markdown's line break would end a pipe-table row, and the paragraphs of a caption
+        # or an HTML cell are written on one line too.
+        return " " if header else "<br>"
     if node.tag == "img":
         if set(node.attrib) - {"src", "alt"}:
             return None
@@ -422,14 +428,17 @@ def table_inline(
         return f"{marker}{content}{marker}"
     if node.tag == "a":
         target = html.escape(_reference.encoded_uri(node.get("href", "")), quote=False)
-        title = node.get("title")
-        suffix = f' "{html.escape(title, quote=True)}"' if title else ""
+        title = html.escape(node.get("title") or "", quote=True)
+        if table_cell:
+            # A pipe-table cell ends at any pipe without a backslash before it, even in a title.
+            title = title.replace("|", r"\|")
+        suffix = f' "{title}"' if title else ""
         return f"[{content}]({target}{suffix})"
     if node.tag in _HTML_ONLY:
         # Markdown has no syntax for these, so they stay HTML tags around Markdown text, as
         # Pandoc writes them in prose; every Markdown renderer reads them in a table cell.
         return None if node.attrib else f"<{node.tag}>{content}</{node.tag}>"
-    # Pandoc renders a link nested in another link as an attribute-less span.
+    # Callers wrap inline content, such as a list item's, in a span.
     if node.tag in {"p", "td", "th", "caption", "span"} and not node.attrib:
         return content
     return None
@@ -487,8 +496,9 @@ def _table_presentation(table: ET.Element) -> ET.Element:
 _CELL_BULLET = "\u2022"
 
 
-def _cell_lines(cell: ET.Element) -> tuple[str | None, str | None]:
-    """Render a cell of paragraphs and lists as lines joined with <br>, or give the reason not.
+def _cell_lines(cell: ET.Element, *, header: bool = False) -> tuple[str | None, str | None]:
+    """Render a cell of paragraphs and lists as lines joined with <br>, or with spaces in a
+    *header* cell, or give the reason not.
 
     A pipe-table cell cannot hold a list, so each list item becomes a line that starts with
     a bullet or its number (Word's letters and Roman numerals become numbers, as elsewhere),
@@ -500,10 +510,10 @@ def _cell_lines(cell: ET.Element) -> tuple[str | None, str | None]:
     lines: list[str] = []
     for child in cell:
         if child.tag == "p":
-            rendered = table_inline(child)
+            rendered = table_inline(child, header=header)
             if rendered is None:
                 return None, "unsupported cell content"
-            lines.append(rendered.strip())
+            lines.append(rendered.strip(" "))
             continue
         if child.tag not in {"ul", "ol"} or set(child.attrib) - {"start", "type"}:
             return None, "unsupported block or inline cell content"
@@ -529,12 +539,12 @@ def _cell_lines(cell: ET.Element) -> tuple[str | None, str | None]:
                 inline = copy.deepcopy(content)
                 inline.tag = "span"
                 inline.attrib.clear()
-                rendered = table_inline(inline)
+                rendered = table_inline(inline, header=header)
                 if rendered is None:
                     return None, "unsupported cell content"
                 prefix = "" if position else f"{marker} "
-                lines.append(f"{prefix}{rendered.strip()}".rstrip())
-    return "<br>".join(lines), None
+                lines.append(f"{prefix}{rendered.strip(' ')}".rstrip(" "))
+    return (" ".join(filter(None, lines)) if header else "<br>".join(lines)), None
 
 
 def _without_quotes(cell: ET.Element) -> ET.Element:
@@ -568,12 +578,13 @@ def _without_quotes(cell: ET.Element) -> ET.Element:
 
 def _cell_markdown(rendered: str, *, header: bool) -> str:
     """A cell without the empty lines that empty Word paragraphs or a trailing line break
-    leave at its start or end; a header cell's spaces are single, outside code."""
-    rendered = re.sub(r"^(?:\s*<br>)+|(?:<br>\s*)+$", "", rendered.strip()).strip()
+    leave at its start or end; a header cell's spaces are single, outside code, and its
+    lines, which become one, keep no indent."""
+    rendered = re.sub(r"^(?:\s*<br>)+|(?:<br>\s*)+$", "", rendered.strip(" ")).strip(" ")
     if header:
         rendered = _syntax.transform_outside_inline_code(
-            rendered, lambda text: re.sub(r" {2,}", " ", text)
-        )
+            rendered, lambda text: re.sub(r"[ \u00a0]{2,}", " ", text)
+        ).strip(" ")
     return rendered
 
 
@@ -607,10 +618,10 @@ def _pipe_table(root: ET.Element) -> tuple[str | None, str | None]:
                 paragraphs = [table_inline(child, header=header) for child in cell]
                 if any(value is None for value in paragraphs):
                     return None, "unsupported cell content"
-                lines = [value.strip() for value in paragraphs if value is not None]
+                lines = [value.strip(" ") for value in paragraphs if value is not None]
                 rendered = " ".join(filter(None, lines)) if header else "<br>".join(lines)
             elif any(child.tag in {"ul", "ol"} for child in cell):
-                rendered, reason = _cell_lines(cell)
+                rendered, reason = _cell_lines(cell, header=header)
                 if rendered is None:
                     return None, reason
             else:
@@ -629,26 +640,112 @@ def _pipe_table(root: ET.Element) -> tuple[str | None, str | None]:
         text = table_inline(caption, table_cell=False)
         if text is None:
             return None, "unsupported caption content"
-        text = re.sub(r"^( {0,3})(#{1,6}|[-+])(?=\s|$)", r"\1\\\2", text)
-        text = re.sub(r"^( {0,3}\d{1,9})([.)])(?=\s)", r"\1\\\2", text)
-        if re.fullmatch(r" {0,3}(?:-\s*){3,}", text):
-            text = text.replace("-", r"\-", 1)
-        captions.append(text)
+        captions.append(_paragraph_start(text))
     rows = [rendered_rows[0], ["---"] * expected, *rendered_rows[1:]]
-    rendered = "\n".join(compact_table_row("|" + "|".join(row) + "|") for row in rows) + "\n"
+    # GFM keeps a pipe right after a backslash in the cell, so a space comes before each pipe.
+    rendered = "\n".join(compact_table_row("| " + " | ".join(row) + " |") for row in rows) + "\n"
     if captions:
         rendered = "\n\n".join(captions) + "\n\n" + rendered
     return rendered, None
 
 
-def render_source_table(table: ET.Element) -> TableRendering:
+def _paragraph_start(text: str) -> str:
+    """*text*, written as a paragraph of its own, with what would make it a heading, a list
+    item or a horizontal rule escaped."""
+    text = re.sub(r"^( {0,3})(#{1,6}|[-+])(?=\s|$)", r"\1\\\2", text)
+    text = re.sub(r"^( {0,3}\d{1,9})([.)])(?=\s)", r"\1\\\2", text)
+    if re.fullmatch(r" {0,3}(?:-\s*){3,}", text):
+        text = text.replace("-", r"\-", 1)
+    return text
+
+
+_BLOCKS = frozenset(
+    {
+        *("blockquote", "caption", "dd", "div", "dl", "dt", "figcaption", "figure", "hr"),
+        *("h1", "h2", "h3", "h4", "h5", "h6", "li", "ol", "p", "pre", "ul"),
+        *("table", "tbody", "td", "tfoot", "th", "thead", "tr"),
+    }
+)
+
+
+def _note_paragraphs(
+    table: ET.Element, notes: re.Pattern[str]
+) -> tuple[dict[str, str], dict[str, int]]:
+    """Replace each paragraph of *table* that refers to a note, by a placeholder of *notes*
+    with the note's number as its group, with a marker; return the Markdown of each paragraph
+    by its marker, and the placeholders that Markdown cannot write, with their numbers.
+
+    A paragraph is a <p>, or the text and inline elements that start a cell or a list item.
+    A heading is not one: Markdown would make it a heading of the page.
+    """
+    parents = {child: parent for parent in table.iter() for child in parent}
+    references: dict[ET.Element, list[re.Match[str]]] = {}
+    for element in table.iter():
+        block = element
+        while block.tag not in _BLOCKS:
+            block = parents[block]
+        texts = [element.text, *(child.tail for child in element)]
+        if found := [match for text in texts for match in notes.finditer(text or "")]:
+            references.setdefault(block, []).extend(found)
+    token = "DOCXTOMDPARAGRAPH" + uuid.uuid4().hex.upper()
+    paragraphs: dict[str, str] = {}
+    kept: dict[str, int] = {}
+    for block, matches in references.items():
+        run: ET.Element | None = None
+        count = 0
+        if block.tag == "p" and not (block.tail or "").strip():
+            run, count = block, len(block)
+        elif block.tag in {"td", "th", "li"}:
+            count = min(
+                (index for index, child in enumerate(block) if child.tag in _BLOCKS),
+                default=len(block),
+            )
+            run = ET.Element("span")
+            run.text = block.text
+            run.extend(copy.deepcopy(child) for child in block[:count])
+        markdown = None if run is None else table_inline(run, table_cell=False)
+        if markdown is not None:
+            markdown = _paragraph_start(markdown.strip(" "))
+            # Pandoc's writer would make a reference and a colon that start it a definition.
+            if (start := notes.match(markdown)) and markdown[start.end() :].startswith(":"):
+                markdown = None
+        # A reference after a block in a cell or list item is not in the paragraph that starts it.
+        held = 0 if run is None else len(notes.findall("".join(run.itertext())))
+        if markdown is None or held != len(matches):
+            kept.update((match.group(0), int(match.group(1))) for match in matches)
+            continue
+        marker = f"{token}P{len(paragraphs)}X"
+        paragraphs[marker] = markdown
+        block.text = marker
+        del block[:count]
+        if block.tag == "p":
+            _unwrap_html_child(parents[block], block)
+    return paragraphs, kept
+
+
+def render_source_table(table: ET.Element, notes: re.Pattern[str] | None = None) -> TableRendering:
+    """*table*, Pandoc's HTML of a Word table, as a pipe table, or else as minimal HTML.
+
+    Markdown reads no footnote reference in HTML, so each paragraph that refers to a note, by
+    a placeholder of *notes*, is written as Markdown, between blank lines. A reference that no
+    such paragraph can hold keeps its placeholder, and the rendering lists it.
+    """
     cleaned = _table_presentation(table)
     omitted = _reference.omit_empty_list_items(cleaned)
     markdown, reason = _pipe_table(cleaned)
     if markdown is not None:
         return TableRendering(markdown, True, omitted=omitted)
     _unwrap_single_paragraphs(cleaned)
-    return TableRendering(_reference.html_element(cleaned) + "\n", False, reason, omitted)
+    paragraphs: dict[str, str] = {}
+    kept: dict[str, int] = {}
+    if notes is not None:
+        paragraphs, kept = _note_paragraphs(cleaned, notes)
+    # A blank line, even one of spaces or tabs, ends HTML in Markdown. The HTML's own, as in
+    # code, are written as Pandoc writes those of raw HTML.
+    text = re.sub(r"\n([ \t]*)\n", r"\n\1&#10;", _reference.html_element(cleaned) + "\n")
+    for marker, paragraph in paragraphs.items():
+        text = re.sub(rf"\n*{marker}\n*", marker, text).replace(marker, f"\n\n{paragraph}\n\n")
+    return TableRendering(text, False, reason, omitted, tuple(kept.items()))
 
 
 def _unwrap_single_paragraphs(table: ET.Element) -> None:
@@ -671,6 +768,7 @@ _TABLE_ID = "docx-to-md-table-"
 # Content of table cells that Pandoc's HTML cannot carry into a pipe table, held as a
 # placeholder until the Markdown is written.
 _PLACEHOLDER = "DOCXTOMDCELL"
+NOTE_AFTER_TABLE = "footnote in a table kept as HTML; written after the table"
 
 
 @dataclass
@@ -680,11 +778,27 @@ class TableCounts:
     multiline_tables: int = 0
     # The text of each placeholder in the Markdown, such as a cell's math.
     placeholders: dict[str, str] = field(default_factory=dict[str, str])
+    # Each table that refers to notes by letters, which follow it, with their numbers and
+    # letters.
+    notes_after: list[tuple[_tree.Element, tuple[tuple[int, str], ...]]] = field(
+        default_factory=list[tuple[_tree.Element, tuple[tuple[int, str], ...]]]
+    )
 
     def restore(self, markdown: str) -> str:
         for placeholder, value in self.placeholders.items():
             markdown = markdown.replace(placeholder, value)
         return markdown
+
+
+def _letter(index: int) -> str:
+    """The label of the *index*th note, from 0, that follows a table on the page: a to z,
+    then aa, ab and on."""
+    letters = ""
+    index += 1
+    while index:
+        index, remainder = divmod(index - 1, 26)
+        letters = chr(ord("a") + remainder) + letters
+    return letters
 
 
 def _math(tex: str, display: bool, math: MathSyntax) -> str:
@@ -699,12 +813,15 @@ def render_tables(
     api: JSONValue,
     math: MathSyntax,
     report: TransformReport,
+    notes: re.Pattern[str] | None = None,
 ) -> TableCounts:
     """Write each table that is not in another table as a pipe table or minimal HTML.
 
     Pandoc writes the tables as HTML in one run, and render_source_table makes each one
-    Markdown when Markdown can hold it. A table it cannot render is left to Pandoc's GFM
-    writer, without Word's column widths.
+    Markdown when Markdown can hold it, with its references to *notes*, which are
+    placeholders, as footnotes. A reference that HTML keeps is a letter instead, a, b and on
+    down the page, which no footnote's number can be. A table it cannot render is left to
+    Pandoc's GFM writer, without Word's column widths.
     """
     counts = TableCounts()
     found = [
@@ -735,6 +852,7 @@ def render_tables(
         _tree.document(wrapped, api), pandoc, "html5+empty_paragraphs", "Rendering Word tables"
     )
     holders = {node.get("id", ""): node for node in _reference.parse_html(written).iter("div")}
+    lettered = 0
     for number, table in enumerate(found, 1):
         counts.tables += 1
         holder = holders.get(f"{_TABLE_ID}{number - 1}")
@@ -742,7 +860,7 @@ def render_tables(
         try:
             if source is None:
                 raise ConversionError("Pandoc wrote no HTML for the table")
-            rendered = render_source_table(source)
+            rendered = render_source_table(source, notes)
         except (ConversionError, ValueError, RecursionError) as error:
             report.skipped_error(
                 "tables", error, f"table {number}", "; written as Pandoc writes it"
@@ -751,8 +869,22 @@ def render_tables(
                 _tree.items(spec)[1] = _tree.element("ColWidthDefault")
             continue
         value = rendered.text.rstrip("\n")
+        if rendered.markdown:
+            # GFM ends a cell at any pipe without a backslash before it, even in an
+            # equation; the rows follow the caption, if any.
+            rows = value.rsplit("\n\n", 1)[-1]
+            for placeholder in set(re.findall(re.escape(token) + r"M\d+X", rows)):
+                written = counts.placeholders[placeholder]
+                counts.placeholders[placeholder] = written.replace("|", r"\|")
+        labels: list[tuple[int, str]] = []
+        for placeholder, note in rendered.notes:
+            label = _letter(lettered)
+            lettered += 1
+            labels.append((note, label))
+            value = value.replace(placeholder, f"<sup>{label}</sup>")
         table.clear()
-        table.update(_tree.raw_block("gfm" if rendered.markdown else "html", value))
+        # Either is GFM: a pipe table, or HTML with paragraphs of Markdown in it.
+        table.update(_tree.raw_block("gfm", value))
         report.applied("lists", "empty Word list item(s) omitted", rendered.omitted)
         if rendered.markdown:
             counts.multiline_tables += "<br>" in value
@@ -765,4 +897,12 @@ def render_tables(
                 section="markdown",
             )
             report.applied("tables", "HTML")
+            for note, label in labels:
+                report.warn(
+                    f"Table {number} remains HTML: footnote {note} written after it, as {label}",
+                    kind=NOTE_AFTER_TABLE,
+                    section="markdown",
+                )
+            if labels:
+                counts.notes_after.append((table, tuple(labels)))
     return counts
