@@ -142,7 +142,21 @@ def test_emphasis_reads_back_as_written_wherever_it_is(seed: int, pandoc: str) -
 
 @pytest.mark.parametrize(
     "line",
-    ["---", "-----", "-", "- - -", "===", "=", "- item", "1. step", "1) step", "+++", "# x"],
+    [
+        "---",
+        "-----",
+        "-",
+        "- - -",
+        "-- --",
+        "--- -- -",
+        "===",
+        "=",
+        "- item",
+        "1. step",
+        "1) step",
+        "+++",
+        "# x",
+    ],
 )
 @pytest.mark.parametrize("position", ["alone", "last-after-a-break", "between-breaks"])
 def test_each_line_stays_text(line: str, position: str, pandoc: str) -> None:
@@ -159,6 +173,14 @@ def test_each_line_stays_text(line: str, position: str, pandoc: str) -> None:
         "between-breaks": [*lead, *words, *tail],
     }[position]
     blocks: list[JSONValue] = [_tree.element("Para", inlines)]
+    expected = html(blocks, api, pandoc)
+    _transforms.escape_rules_and_underlines(blocks)
+    assert gfm_as_html(gfm(blocks, api, pandoc), pandoc) == expected
+
+
+@pytest.mark.parametrize("line", ["---", "-- --"])
+def test_a_line_in_a_note_that_a_table_refers_to_stays_text(line: str, pandoc: str) -> None:
+    blocks, api = read(f"| Cell[^1] |\n| --- |\n| x |\n\n[^1]: \\{line}\n", pandoc, "gfm")
     expected = html(blocks, api, pandoc)
     _transforms.escape_rules_and_underlines(blocks)
     assert gfm_as_html(gfm(blocks, api, pandoc), pandoc) == expected
@@ -244,6 +266,25 @@ def test_headings_and_link_text_are_one_line(pandoc: str) -> None:
     _transforms.single_lines(blocks, report)
     assert gfm(blocks, api, pandoc) == (
         "# Top bottom\n\n[one two](https://example.test/)\\\nnext\n"
+    )
+    assert dict(report.records["headings"].skipped) == {
+        "Word line break in a heading; a Markdown heading is one line": 1
+    }
+
+
+def test_a_line_break_at_either_end_of_a_links_text_goes_outside_it(pandoc: str) -> None:
+    link = '<a href="https://example.test/">'
+    blocks, api = read(
+        f"<h1>See {link}the spec<br></a>now</h1><p>Read {link}the guide<br></a>today, "
+        f"then{link}<br><strong>the start</strong></a> follows.</p>",
+        pandoc,
+    )
+    report = TransformReport()
+    _transforms.single_lines(blocks, report)
+    assert gfm(blocks, api, pandoc) == (
+        "# See [the spec](https://example.test/) now\n\n"
+        "Read [the guide](https://example.test/)\\\ntoday, then\\\n"
+        "[**the start**](https://example.test/) follows.\n"
     )
     assert dict(report.records["headings"].skipped) == {
         "Word line break in a heading; a Markdown heading is one line": 1

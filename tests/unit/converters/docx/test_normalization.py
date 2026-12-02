@@ -190,6 +190,17 @@ def test_qualification_compares_visible_titles_and_keeps_inline_format() -> None
     assert "## Two - Flow." in result
 
 
+def test_qualification_compares_the_text_of_escaped_angle_brackets_and_code() -> None:
+    # An HTML tag shows no text of its own; escaped angle brackets and code do.
+    text = (
+        "# A\n\n## Set \\<speeds>\n\n## Use `<a>`\n\n## H<sub>2</sub>O\n\n"
+        "# B\n\n## Set \\<modes>\n\n## Use `<b>`\n\n## H2O\n"
+    )
+    result, changes = _navigation.qualify_duplicate_headings(text)
+    assert result == text.replace("## H<sub>", "## A - H<sub>").replace("## H2O", "## B - H2O")
+    assert len(changes) == 2
+
+
 def test_qualification_cannot_create_title_collisions() -> None:
     text = (
         "# Parent\n\n## Flow\n\n# Other\n\n## Flow\n\n"
@@ -271,6 +282,56 @@ def test_angle_brackets_that_could_start_markup_stay_escaped(pandoc: str) -> Non
         r"- \> an item" + "\n\n"
         r"Mail \<1a@b.co\> about \[3:0\]." + "\n"
     )
+    assert _normalization.drop_unneeded_escapes(text, pandoc) == (
+        text.replace(r"\[3:0\]", "[3:0]"),
+        2,
+    )
+
+
+def test_stars_underscores_pipes_and_hashes_lose_the_escapes_that_nothing_needs(
+    pandoc: str,
+) -> None:
+    text = (
+        r"a \* b, a\|b, see \#tag and a_b\_ here." + "\n\n"
+        r"Total: 5 \* 3 → 15." + "\n\n"
+        "| Op | Note |\n| --- | --- |\n"
+        r"| a\|b | 2 \* 3 |" + "\n"
+    )
+    expected = (
+        "a * b, a|b, see #tag and a_b_ here.\n\n"
+        "Total: 5 * 3 → 15.\n\n"
+        "| Op | Note |\n| --- | --- |\n"
+        r"| a\|b | 2 * 3 |" + "\n"
+    )
+    assert _normalization.drop_unneeded_escapes(text, pandoc) == (expected, 6)
+
+
+def test_stars_underscores_pipes_and_hashes_that_could_be_markup_stay_escaped(
+    pandoc: str,
+) -> None:
+    # A list item, a heading, an Azure DevOps Wiki work item, emphasis, a table that interrupts
+    # a paragraph and a web address.
+    text = (
+        r"\* not an item and \#1" + "\n\n"
+        r"\# not a heading" + "\n\n"
+        r"5 \* 3 = 15 and 4 \* 2 = 8, x\_ and y\_" + "\n\n"
+        "Lead\\\na\\|b\\\n-\\|-\n\n"
+        r"see www.example.com/a_b\_ now" + "\n"
+    )
+    assert _normalization.drop_unneeded_escapes(text, pandoc) == (text, 0)
+
+
+@pytest.mark.parametrize(
+    "note",
+    [
+        pytest.param(r"\# of samples per run.", id="heading"),
+        pytest.param(r"\* Estimated values.", id="list-item"),
+    ],
+)
+def test_a_note_that_starts_like_a_heading_or_list_item_stays_escaped(
+    note: str, pandoc: str
+) -> None:
+    text = r"Set bits \[3:0\] to idle and see \<speeds>.[^1]" + f"\n\n[^1]: {note}\n"
     assert _normalization.drop_unneeded_escapes(text, pandoc) == (
         text.replace(r"\[3:0\]", "[3:0]"),
         2,

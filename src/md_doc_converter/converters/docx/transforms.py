@@ -7,6 +7,7 @@ import re
 import unicodedata
 import uuid
 from collections import Counter
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -154,7 +155,7 @@ def unwrap_containers(blocks: list[JSONValue]) -> None:
 
 def _one_line(inlines: list[JSONValue]) -> None:
     """Make *inlines*, and the inlines that they hold, one line: a break becomes a space."""
-    for value in _tree.lists(inlines):
+    for value in _tree.lists(inlines, skip=frozenset({"Note"})):
         if _tree.kind(value) != "inline":
             continue
         result: list[JSONValue] = []
@@ -175,7 +176,19 @@ def _one_line(inlines: list[JSONValue]) -> None:
 def single_lines(blocks: list[JSONValue], report: TransformReport) -> None:
     """Write each heading and link text on one line, which Markdown needs: a Word line break
     in one becomes a space. The breaks that start or end a heading, which show nothing, as
-    those of a paragraph, go."""
+    those of a paragraph, go. Those that start or end a link's text move outside it, where
+    they show. A note that one refers to keeps its line breaks."""
+
+    def outside(element: Element) -> list[Element]:
+        if element["t"] != "Link":
+            return [element]
+        text = _tree.items(_tree.items(element["c"])[1])
+        before = _trim_breaks(text, end=False)
+        after = _trim_breaks(text, end=True)
+        return [*_shown(before), element, *_shown(after)]
+
+    _tree.rewrite(blocks, inline=outside)
+    notes = frozenset({"Note"})
     for element in _tree.walk(blocks):
         if element["t"] not in {"Header", "Link"}:
             continue
@@ -183,7 +196,7 @@ def single_lines(blocks: list[JSONValue], report: TransformReport) -> None:
         if element["t"] == "Header":
             _trim_breaks(inlines, end=False)
             _trim_breaks(inlines, end=True)
-            if any(found["t"] == "LineBreak" for found in _tree.walk(inlines)):
+            if any(found["t"] == "LineBreak" for found in _tree.walk(inlines, skip=notes)):
                 report.skipped(
                     "headings",
                     "Word line break in a heading; a Markdown heading is one line",
@@ -192,24 +205,60 @@ def single_lines(blocks: list[JSONValue], report: TransformReport) -> None:
         _one_line(inlines)
 
 
-def _trim_breaks(inlines: list[JSONValue], *, end: bool) -> None:
+def _invisible_markup(value: JSONValue) -> bool:
+    """Whether *value* is the span of a Word bookmark or a tag of a highlight, as
+    unwrap_containers keeps them, which show nothing."""
+    element = _tree.node(value)
+    if element["t"] == "RawInline":
+        return _tree.items(element["c"]) in (["html", "<mark>"], ["html", "</mark>"])
+    if element["t"] != "Span":
+        return False
+    attributes, content = _tree.items(element["c"])
+    identity, classes, _attributes = _tree.items(attributes)
+    return bool(identity) and "anchor" in _tree.items(classes) and not _tree.items(content)
+
+
+def _shown(breaks: list[JSONValue]) -> list[Element]:
+    """What *breaks* show between the words around them."""
+    if any(_tree.tag(value) == "LineBreak" for value in breaks):
+        return [_tree.element("LineBreak")]
+    return [_tree.element("Space")] if breaks else []
+
+
+def _trim_breaks(inlines: list[JSONValue], *, end: bool) -> list[JSONValue]:
     """Remove the breaks and spaces at one end of *inlines*, inside formatting there too, and
-    the formatting that they leave empty."""
-    edge = -1 if end else 0
-    path = [inlines]
-    while path:
-        current = path[-1]
-        while current and _tree.tag(current[edge]) in _tree.BREAKS:
-            del current[edge]
-        if not current:
-            path.pop()
-            if path:
-                del path[-1][edge]
-            continue
-        last = _tree.node(current[edge])
-        if last["t"] not in _tree.WRAPPERS:
-            return
-        path.append(_tree.items(last["c"]))
+    the formatting that they leave empty. The breaks beyond a bookmark or a highlight's tag go
+    too. Return the breaks and spaces removed."""
+    removed: list[JSONValue] = []
+    step = -1 if end else 1
+    path: list[tuple[list[JSONValue], int]] = []
+    current = inlines
+    index = len(current) - 1 if end else 0
+    while True:
+        while 0 <= index < len(current):
+            value = current[index]
+            if _tree.tag(value) in _tree.BREAKS:
+                removed.append(current.pop(index))
+                if end:
+                    index -= 1
+            elif _invisible_markup(value):
+                index += step
+            elif _tree.tag(value) in _tree.WRAPPERS:
+                path.append((current, index))
+                current = _tree.items(_tree.node(value)["c"])
+                index = len(current) - 1 if end else 0
+            else:
+                return removed
+        if not path:
+            return removed
+        # The formatting shows nothing at this end, so the breaks beyond it go too.
+        holder, position = path.pop()
+        if current:
+            index = position + step
+        else:
+            del holder[position]
+            index = position - 1 if end else position
+        current = holder
 
 
 def _split_at_blank_lines(inlines: list[JSONValue]) -> list[list[JSONValue]]:
@@ -394,20 +443,30 @@ def _edge(inlines: list[JSONValue], *, start: bool) -> str | None:
     return None
 
 
-# A line of only dashes or equals signs, which Markdown can read as a horizontal rule or as
-# the underline of a heading.
-_RULE_OR_UNDERLINE = re.compile(r"(?:-+|=+)[ \t]*$")
+# A line that Markdown can read as a horizontal rule or as the underline of a heading.
+_RULE_OR_UNDERLINE = re.compile(r"(?:([-*_])(?:[ \t]*\1){2,}|-+|=+)[ \t]*$")
+
+
+def _outside_tables(blocks: list[JSONValue]) -> Iterator[Element]:
+    """Every element of *blocks* outside tables, and in the notes that tables refer to."""
+    for element in _tree.walk(blocks, skip=frozenset({"Table"})):
+        yield element
+        if element["t"] == "Table":
+            for note in _tree.walk(element):
+                if note["t"] == "Note":
+                    yield from _outside_tables(_tree.items(note["c"]))
 
 
 def escape_rules_and_underlines(blocks: list[JSONValue]) -> None:
-    """Keep as text a paragraph's last line of dashes, or of equals signs after a line break.
+    """Keep as text a paragraph's last line that Markdown would read as a horizontal rule, or,
+    after a line break, as the underline of a heading.
 
-    Pandoc's GFM writer (3.12.1) writes them as they are
+    Pandoc's GFM writer (3.12.1) writes dashes and equals signs as they are
     (https://github.com/jgm/pandoc/issues/11992), so "---" alone would be a horizontal rule,
     and after a Word line break it, or "===", would make the paragraph a heading. Tables
-    write their own lines.
+    write their own lines, but not those of the notes that they refer to.
     """
-    for element in _tree.walk(blocks, skip=frozenset({"Table"})):
+    for element in _outside_tables(blocks):
         if element["t"] not in {"Para", "Plain"}:
             continue
         inlines = _tree.items(element["c"])
@@ -423,6 +482,45 @@ def escape_rules_and_underlines(blocks: list[JSONValue]) -> None:
         first = _tree.text(_tree.node(inlines[start])["c"])
         rest: list[JSONValue] = [_tree.string(first[1:])] if first[1:] else []
         inlines[start : start + 1] = [_tree.raw_inline("gfm", "\\" + first[0]), *rest]
+
+
+# What Pandoc's GFM writer escapes after a line break, where it could start a list item.
+_LIST_MARKER = re.compile(r"[-+]|\d{1,9}[.)]")
+
+
+def keep_heading_note_breaks(blocks: list[JSONValue]) -> None:
+    r"""Write each line break of a note that a heading refers to as GFM's backslash at the end
+    of a line, and escape a list item's marker that starts the next line, as Pandoc does.
+
+    Pandoc's GFM writer (3.12.1) writes a heading on one line, with every line break in it as
+    a space, even those of the notes that it refers to, which it defines apart. Tables are
+    left as they are: a line break written so would end a row.
+    """
+    notes = [
+        note
+        for heading in _tree.walk(blocks)
+        if heading["t"] == "Header"
+        for note in _tree.walk(heading)
+        if note["t"] == "Note"
+    ]
+    for note in notes:
+        for value in _tree.lists(note["c"], skip=frozenset({"Table"})):
+            if _tree.kind(value) != "inline":
+                continue
+            result: list[JSONValue] = []
+            after_break = False
+            for child in value:
+                if _tree.tag(child) == "LineBreak":
+                    result.append(_tree.raw_inline("gfm", "\\\n"))
+                    after_break = True
+                    continue
+                if after_break and _tree.tag(child) == "Str":
+                    text = _tree.text(_tree.node(child)["c"])
+                    if _LIST_MARKER.fullmatch(text):
+                        child = _tree.raw_inline("gfm", text[:-1] + "\\" + text[-1])
+                result.append(child)
+                after_break = False
+            value[:] = result
 
 
 def unnest_emphasis(blocks: list[JSONValue]) -> None:

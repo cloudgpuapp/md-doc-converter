@@ -1920,6 +1920,48 @@ def test_breaks_at_paragraph_edges_go_and_a_blank_line_starts_a_paragraph(
     )
 
 
+def test_breaks_at_paragraph_edges_go_beside_bookmarks_and_highlights(convert: Converter) -> None:
+    def line(*parts: str | ET.Element | None) -> ET.Element:
+        """A paragraph of *parts*, None being a line break."""
+        result = ET.Element(W + "p")
+        for part in parts:
+            if part is None:
+                ET.SubElement(ET.SubElement(result, W + "r"), W + "br")
+            else:
+                result.append(_ooxml.word_run(part) if isinstance(part, str) else part)
+        return result
+
+    def start(name: str) -> ET.Element:
+        return ET.Element(W + "bookmarkStart", {W + "id": name, W + "name": name})
+
+    def highlighted(*parts: str | None) -> ET.Element:
+        run = formatted(ET.Element(W + "r"), "highlight", "yellow")
+        for part in parts:
+            if part is None:
+                ET.SubElement(run, W + "br")
+            else:
+                ET.SubElement(run, W + "t", {_ooxml.XML_SPACE: "preserve"}).text = part
+        return run
+
+    result, _stats = convert(
+        [
+            line(start("_Start"), None, "Starts"),
+            line("Ends", None, start("_End")),
+            line(highlighted(None, "Highlight")),
+            line(highlighted("Highlight", None)),
+            table(
+                row(cell("Head"), header=True),
+                row(cell(line(highlighted("Cell", None)))),
+                columns=1,
+            ),
+        ]
+    )
+    assert result == (
+        "Starts\n\nEnds\n\n<mark>Highlight</mark>\n\n<mark>Highlight</mark>\n\n"
+        "| Head |\n| --- |\n| <mark>Cell</mark> |\n"
+    )
+
+
 @pytest.mark.parametrize(
     "simple", [pytest.param(False, id="complex"), pytest.param(True, id="simple")]
 )
@@ -2417,7 +2459,7 @@ def test_screen_tips_become_link_titles_and_double_strikethrough_is_struck(
     tipped = hyperlink("Spec site", relation="site")
     link = tipped.find(W + "hyperlink")
     assert link is not None
-    link.set(W + "tooltip", 'Opens the "specification"')
+    link.set(W + "tooltip", 'Opens the "specification" &amp; &#0;')
     struck = paragraph_of(
         formatted(_ooxml.word_run("double"), "dstrike"),
         _ooxml.word_run(" and "),
@@ -2428,7 +2470,8 @@ def test_screen_tips_become_link_titles_and_double_strikethrough_is_struck(
         relations=(("site", "hyperlink", "https://example.test/spec", "External"),),
     )
     assert (
-        result == '[Spec site](https://example.test/spec "Opens the \\"specification\\"")\n\n'
+        result == "[Spec site](https://example.test/spec "
+        '"Opens the \\"specification\\" &amp;amp; &amp;#0;")\n\n'
         "~~double~~ and ~~single~~\n"
     )
 
@@ -2722,6 +2765,43 @@ def test_a_footnote_in_a_heading_in_a_table_follows_the_table(convert: Converter
     )
     assert "Table 1 remains HTML: footnote 1 written after it, as a" in warnings
     assert report.sections[_tables.NOTE_AFTER_TABLE] == "markdown"
+
+
+def test_a_note_keeps_its_line_breaks_when_a_heading_or_link_refers_to_it(
+    convert: Converter,
+) -> None:
+    # The notes' lines start like list items, which must stay text.
+    def refer(holder: ET.Element, number: str) -> ET.Element:
+        ET.SubElement(ET.SubElement(holder, W + "r"), W + "footnoteReference", {W + "id": number})
+        return holder
+
+    heading = refer(paragraph("Scope", "Heading1"), "1")
+    link = hyperlink("Spec", relation="site")
+    anchor = link.find(W + "hyperlink")
+    assert anchor is not None
+    refer(anchor, "2")
+    notes = ET.Element(W + "footnotes")
+    for number in ("1", "2"):
+        note = paragraph("Applies to:")
+        for line in ("- Block A", "1. Block B"):
+            ET.SubElement(ET.SubElement(note, W + "r"), W + "br")
+            note.append(_ooxml.word_run(line))
+        ET.SubElement(notes, W + "footnote", {W + "id": number}).append(note)
+    result, report, warnings = convert.reported(
+        [heading, link],
+        relations=(
+            ("notes", "footnotes", "footnotes.xml", "Internal"),
+            ("site", "hyperlink", "https://example.test/", "External"),
+        ),
+        extras={"word/footnotes.xml": _ooxml.word_xml_bytes(notes)},
+    )
+    definition = "Applies to:\\\n    \\- Block A\\\n    1\\. Block B"
+    assert result == (
+        "# Scope[^1]\n\n[Spec](https://example.test/)[^2]\n\n"
+        f"[^1]: {definition}\n\n[^2]: {definition}\n"
+    )
+    assert not report.records["headings"].skipped
+    assert "headings:" not in warnings
 
 
 def test_bookmark_on_an_empty_heading_goes_to_the_heading_after_it(convert: Converter) -> None:
@@ -4719,6 +4799,14 @@ def test_brackets_stay_escaped_only_where_they_could_be_read_differently(
     assert r"1. \[1:0\]: low bits" in result
     assert "| mode[1:0] | 7) seven |" in result
     assert report.records["cleanup"].applied["unneeded escape(s) removed"] == 7
+
+
+def test_pipes_on_lines_side_by_side_stay_escaped(convert: Converter) -> None:
+    modes = paragraph("Mode: on | off")
+    ET.SubElement(ET.SubElement(modes, W + "r"), W + "br")
+    modes.append(_ooxml.word_run("Speed: low | high"))
+    result, _stats = convert([modes, paragraph("Choose on | off.")])
+    assert result == "Mode: on \\| off\\\nSpeed: low \\| high\n\nChoose on | off.\n"
 
 
 def test_list_items_without_text_are_omitted_keeping_word_numbers(convert: Converter) -> None:
