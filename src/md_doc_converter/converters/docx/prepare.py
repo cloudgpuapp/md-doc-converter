@@ -3,7 +3,9 @@
 Pandoc reads Word well, but not everything as docx-to-md converts it. The copy shows the
 document with every change accepted, keeps the text that fields and text boxes show, drops
 hidden text, and says in terms Pandoc reads which paragraphs are headings, code and plain
-text, and which image file each picture shows. The source document is never changed.
+text, and which image file each picture shows. The footnotes and endnotes get the same steps,
+except those for headings, text boxes, bookmarks, the pictures' files and the content between
+list items. The source document is never changed.
 """
 
 from __future__ import annotations
@@ -16,7 +18,7 @@ import urllib.parse
 import uuid
 import zipfile
 from collections.abc import Callable, Collection
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from xml.etree import ElementTree as ET
 
@@ -26,7 +28,12 @@ from md_doc_converter.converters.docx import publication as _publication
 from md_doc_converter.converters.docx import reference as _reference
 from md_doc_converter.converters.docx import tables as _tables
 from md_doc_converter.converters.docx.diagnostics import TransformReport, describe, transform
-from md_doc_converter.converters.docx.models import ConversionError, ConversionPaths, WordPackage
+from md_doc_converter.converters.docx.models import (
+    ConversionError,
+    ConversionPaths,
+    WordPackage,
+    relationships_part_of,
+)
 from md_doc_converter.converters.docx.ooxml import (
     DRAWING,
     IMAGE_CONTAINERS,
@@ -66,6 +73,11 @@ _LIST_GAPS = "empty paragraph(s) inside a Word list omitted"
 # The text that starts each paragraph that tells the tree where a table or paragraph between
 # the items of a Word list goes.
 LIST_MARKER = "DOCXTOMDLIST"
+# The text of the runs that mark each Word phonetic guide, a ruby, for the tree.
+RUBY_MARKER = "DOCXTOMDRUBY"
+IMPORTED_DOCUMENT = (
+    "Word imported document (altChunk): not converted; omitted; save the document in Word"
+)
 UNINDENTED_IN_LIST = (
     "Word table or paragraph between items of a list is not indented into the list; "
     "the items after it start a new list"
@@ -84,6 +96,12 @@ _TEXT_TAGS = frozenset(
 )
 # Paragraph styles that Pandoc reads as metadata when they lead the document.
 _METADATA_STYLES = frozenset({"title", "subtitle", "author", "date", "abstract"})
+# The parts that Pandoc reads Word's footnotes and endnotes from, whatever the relationships say.
+_NOTES_PARTS = ("word/footnotes.xml", "word/endnotes.xml")
+_NOTE_REFERENCES = {
+    WORD + "footnote": WORD + "footnoteReference",
+    WORD + "endnote": WORD + "endnoteReference",
+}
 # Paragraph styles that make Pandoc take the paragraph as the caption of a table or picture
 # beside it, away from its place.
 _CAPTION_STYLES = frozenset({"caption", "table caption", "image caption"})
@@ -103,6 +121,23 @@ _NOT_CODE = frozenset(
 # Elements between runs that neither end a run of code nor show anything.
 _TRANSPARENT = frozenset(
     {WORD + "proofErr", WORD + "bookmarkStart", WORD + "bookmarkEnd", WORD + "permStart"}
+)
+# Range markup, which shows nothing.
+_RANGE_MARKUP = frozenset(
+    WORD + name
+    for name in (
+        "bookmarkStart",
+        "bookmarkEnd",
+        "commentRangeStart",
+        "commentRangeEnd",
+        "permStart",
+        "permEnd",
+        "proofErr",
+        "moveFromRangeStart",
+        "moveFromRangeEnd",
+        "moveToRangeStart",
+        "moveToRangeEnd",
+    )
 )
 _RUN_WRAPPERS = frozenset(
     {WORD + "smartTag", WORD + "customXml", WORD + "sdt", WORD + "sdtContent"}
@@ -144,6 +179,38 @@ class PreparedDocument:
     # The text that starts each paragraph that marks a table or paragraph between the items of
     # a list for the tree, which removes them all.
     list_marker: str = ""
+    ruby_marker: str = ""
+
+
+@dataclass
+class _Part:
+    """A part of the prepared copy that Pandoc reads text from: the document or its notes."""
+
+    name: str
+    root: ET.Element
+    relationships: ET.Element
+
+
+def _read_notes(package: WordPackage) -> list[_Part]:
+    """The parts of Word's footnotes and endnotes. One that cannot be read, such as one nested
+    too deeply, stays as it is, for Pandoc to read if it can."""
+    notes: list[_Part] = []
+    for name in _NOTES_PARTS:
+        if name not in package.parts:
+            continue
+        relationships_part = relationships_part_of(name)
+        relationships = package.parts.get(relationships_part)
+        try:
+            root = _ooxml.read_xml(name, package.parts[name])
+            links = (
+                ET.Element(_ooxml.PACKAGE_REL + "Relationships")
+                if relationships is None
+                else _ooxml.read_xml(relationships_part, relationships)
+            )
+        except ET.ParseError:
+            continue
+        notes.append(_Part(name, root, links))
+    return notes
 
 
 @dataclass
@@ -384,16 +451,15 @@ def _unlink_targetless_links(
             _unwrap(link, parents)
 
 
-def _text_boxes_after_paragraphs(root: ET.Element, report: TransformReport) -> set[ET.Element]:
+def _text_boxes_after_paragraphs(
+    root: ET.Element, numbers: dict[ET.Element, int], report: TransformReport
+) -> set[ET.Element]:
     """Move the paragraphs of each text box after the paragraph it is anchored to; return them.
 
     Pandoc reads a VML text box where it is, splitting its paragraph, which a list item does
     not survive, and drops the text of a DrawingML one without a VML copy.
     """
     parents = {child: parent for parent in root.iter() for child in parent}
-    numbers = {
-        paragraph: index for index, paragraph in enumerate(_ooxml.scoped_iter(root, WORD + "p"))
-    }
     moved: dict[ET.Element, int] = {}
     boxed: set[ET.Element] = set()
     for container in list(_ooxml.scoped_iter(root)):
@@ -453,11 +519,12 @@ def _keep_metadata_in_body(
     """Keep the leading Title, Subtitle, Author, Date and Abstract paragraphs in the body.
 
     Pandoc reads them as metadata, which it does not write; without the style, they are
-    paragraphs. The *title*, already a heading, is passed over.
+    paragraphs. The *title*, already a heading, is passed over, and so is range markup, such
+    as a bookmark's start, which Pandoc skips too.
     """
     body = root.find(WORD + "body")
     for paragraph in [] if body is None else list(body):
-        if paragraph is title:
+        if paragraph is title or paragraph.tag in _RANGE_MARKUP:
             continue
         if paragraph.tag != WORD + "p" or _ooxml.pandoc_heading(paragraph, styles.definitions):
             return
@@ -566,6 +633,7 @@ def _prepare_headings(
     styles: _Styles,
     list_item: Callable[[ET.Element], bool],
     in_table: Callable[[ET.Element], bool],
+    numbers: dict[ET.Element, int],
     report: TransformReport,
 ) -> tuple[list[ET.Element], ET.Element | None]:
     """Give each heading a "heading N" style at its final level, and make the rest paragraphs.
@@ -579,13 +647,14 @@ def _prepare_headings(
     MD001 would report it; headings in tables are left out of that.
 
     A paragraph in Word's Title style before the first heading is the only level 1 heading,
-    and the headings outside tables move down one level; a level 6 one, which has no level
-    left, is a paragraph. Return the headings, and the title.
+    and every other heading, in a table too, moves down one level; a level 6 one, which has no
+    level left, is a paragraph. Return the headings, and the title.
     """
     levels: dict[ET.Element, int] = {}
     title: ET.Element | None = None
     titled = False
-    for index, paragraph in enumerate(_ooxml.scoped_iter(root, WORD + "p")):
+    for paragraph in _ooxml.scoped_iter(root, WORD + "p"):
+        where = f"paragraph {numbers[paragraph] + 1}" if paragraph in numbers else "the document"
         if not titled and _is_title(paragraph, styles) and _shows_text(paragraph):
             titled = True
             if not in_table(paragraph) and all(in_table(heading) for heading in levels):
@@ -612,7 +681,7 @@ def _prepare_headings(
             report.skipped(
                 "headings",
                 reason + "; kept as a paragraph",
-                f"paragraph {index + 1}: {error}; kept as a paragraph",
+                f"{where}: {error}; kept as a paragraph",
                 section="markdown" if "no Markdown equivalent" in reason else "word",
             )
             _make_plain_paragraph(paragraph)
@@ -625,11 +694,11 @@ def _prepare_headings(
             and list_item(paragraph)
             and not _numbered_by_its_style(paragraph)
         ):
-            report.skipped("headings", _LISTED_HEADING, f"paragraph {index + 1}: {_LISTED_HEADING}")
+            report.skipped("headings", _LISTED_HEADING, f"{where}: {_LISTED_HEADING}")
             continue
         if not _shows_text(paragraph):
             reason = _PICTURE_HEADING if _has_picture(paragraph) else _EMPTY_HEADING
-            report.skipped("headings", reason, f"paragraph {index + 1}: {reason}")
+            report.skipped("headings", reason, f"{where}: {reason}")
             _make_plain_paragraph(paragraph)
             continue
         levels[paragraph] = level
@@ -647,7 +716,7 @@ def _prepare_headings(
         previous = level
     if title is not None:
         moved = 0
-        for paragraph in body:
+        for paragraph in [paragraph for paragraph in levels if paragraph is not title]:
             if levels[paragraph] < 6:
                 levels[paragraph] += 1
                 moved += 1
@@ -805,25 +874,24 @@ def _code_paragraph(lines: list[str], style: str, indent: int | None) -> ET.Elem
 
 
 def _prepare_code(
-    root: ET.Element,
+    body: ET.Element,
     styles: _Styles,
     package: WordPackage,
     headings: Collection[ET.Element],
     list_item: Callable[[ET.Element], bool],
+    numbers: dict[ET.Element, int],
     report: TransformReport,
 ) -> None:
-    """Mark text in a monospace font as code, in the styles Pandoc reads as code.
+    """Mark text in a monospace font in *body*, the document's body or a note, as code, in the
+    styles Pandoc reads as code.
 
-    Consecutive body paragraphs whose text is all monospace, with the empty paragraphs in a
-    monospace font between them, become one paragraph in the Source Code style, which Pandoc
-    reads as a code block; so does a top-level one-cell table that holds only such paragraphs
+    Consecutive paragraphs of *body* whose text is all monospace, with the empty paragraphs in
+    a monospace font between them, become one paragraph in the Source Code style, which Pandoc
+    reads as a code block; so does a one-cell table of *body* that holds only such paragraphs
     and empty ones. Other monospace runs, outside headings, hyperlinks and fields, take the
     Verbatim Char style, which Pandoc reads as inline code. Word's typographic quotes, dashes
     and ellipses in code become ASCII.
     """
-    body = root.find(WORD + "body")
-    if body is None:
-        return
     properties = _ooxml.RunProperties(package.styles)
 
     def plain(paragraph: ET.Element) -> bool:
@@ -916,13 +984,14 @@ def _prepare_code(
         indent = _paragraph_indent(group[0], styles)
         for paragraph in group:
             body.remove(paragraph)
-        body.insert(
-            position,
-            _code_paragraph(lines, styles.style("paragraph", _CODE_BLOCK_STYLE), indent),
-        )
+        code = _code_paragraph(lines, styles.style("paragraph", _CODE_BLOCK_STYLE), indent)
+        body.insert(position, code)
+        if group[0] in numbers:
+            # Warnings name the code by the paragraph where it starts.
+            numbers[code] = numbers[group[0]]
 
     in_blocks = {paragraph for group in groups for paragraph in group}
-    for paragraph in list(_ooxml.scoped_iter(root, WORD + "p")):
+    for paragraph in list(_ooxml.scoped_iter(body, WORD + "p")):
         if paragraph in in_blocks or paragraph in headings:
             continue
         for container, runs in _code_spans(paragraph, properties):
@@ -1008,6 +1077,35 @@ def _select_image(
     return name
 
 
+def _choose_note_pictures(
+    part: _Part, package: WordPackage, numbers: dict[ET.Element, int], report: TransformReport
+) -> None:
+    """Choose between Word's SVG version of each picture in the notes *part* and the copy that
+    Word keeps with it, as for the body's pictures: Pandoc takes the SVG version, even one that
+    the checks refuse."""
+    parents = {child: parent for parent in part.root.iter() for child in parent}
+    relations = {node.get("Id", ""): node for node in part.relationships}
+    # The targets of the notes' relationships are relative to the notes' part.
+    source = replace(package, document_part=part.name)
+    for node in list(part.root.iter(DRAWING + "blip")):
+        if next(node.iter(SVG_DRAWING + "svgBlip"), None) is None:
+            continue
+        paragraph = parents.get(node)
+        while paragraph is not None and paragraph.tag != WORD + "p":
+            paragraph = parents.get(paragraph)
+        where = (
+            f"image at paragraph {numbers[paragraph] + 1}"
+            if paragraph in numbers
+            else "image in a note"
+        )
+        try:
+            _select_image(node, relations, parents, source, report, where)
+        except ConversionError as error:
+            for attribute in (REL + "embed", REL + "link", REL + "id"):
+                node.attrib.pop(attribute, None)
+            report.skipped_error("images", error, where, "; image dropped")
+
+
 def _separate_vml_images(
     unit: ET.Element, rest: list[tuple[ET.Element, str]], parents: dict[ET.Element, ET.Element]
 ) -> None:
@@ -1037,6 +1135,7 @@ def _prepare_images(
     relationships: ET.Element,
     package: WordPackage,
     modified: dict[str, bytes],
+    numbers: dict[ET.Element, int],
     report: TransformReport,
 ) -> dict[str, PreparedImage]:
     """Point each picture at a media part of its own, holding the image it shows.
@@ -1047,7 +1146,7 @@ def _prepare_images(
     parents = {child: parent for parent in root.iter() for child in parent}
     relations = {node.get("Id", ""): node for node in relationships}
     units = _ooxml.image_units(root)
-    descriptions = _media.image_descriptions(root, units)
+    descriptions = _media.image_descriptions(root, units, numbers)
     images: dict[str, PreparedImage] = {}
     folder = posixpath.dirname(package.document_part)
     for unit, description in zip(units, descriptions, strict=True):
@@ -1081,8 +1180,6 @@ def _prepare_images(
             )
         if unit.tag != WORD + "drawing":
             _separate_vml_images(unit, shown[1:], parents)
-    paragraphs = list(_ooxml.scoped_iter(root, WORD + "p"))
-    numbers = {paragraph: index for index, paragraph in enumerate(paragraphs)}
     for container in _ooxml.image_containers_without_images(root):
         owner = parents.get(container)
         while owner is not None and owner.tag != WORD + "p":
@@ -1145,6 +1242,7 @@ def _mark_list_content(
     list_of: Callable[[ET.Element], str | None],
     boxed: Collection[ET.Element],
     marker: str,
+    numbers: dict[ET.Element, int],
     report: TransformReport,
 ) -> None:
     """Mark each table and paragraph between two items of a Word list in the body for the tree
@@ -1177,7 +1275,6 @@ def _mark_list_content(
     body = root.find(WORD + "body")
     if body is None or not levels:
         return
-    numbers = _paragraph_numbers(root)
 
     def item(node: ET.Element) -> _OpenItem | None:
         """*node* as an item of a Word list that Pandoc reads as one, with its level."""
@@ -1374,6 +1471,47 @@ def _report_drifted_bookmarks(root: ET.Element, report: TransformReport) -> None
             )
 
 
+def _retarget_links(
+    root: ET.Element, relationships: ET.Element, paths: ConversionPaths, report: TransformReport
+) -> None:
+    """Give each hyperlink of *root* a target that Pandoc reads as Word means it."""
+    relations = {node.get("Id", ""): node for node in relationships}
+    for relation in relationships:
+        if relation.get("Type", "").endswith("/hyperlink"):
+            try:
+                relation.set("Target", rebase_link(relation.get("Target", ""), paths))
+            except ConversionError as error:
+                report.skipped_error("links", error, "hyperlink target", "; target kept as written")
+    for link in list(root.iter(WORD + "hyperlink")):
+        anchor = link.get(WORD + "anchor")
+        relation = relations.get(link.get(REL + "id") or "")
+        if not anchor or relation is None:
+            continue
+        try:
+            parsed = _reference.split_uri(relation.get("Target", ""))
+        except ConversionError:
+            continue
+        if parsed.path or parsed.scheme or parsed.netloc:
+            # A link to a place in another document: the fragment joins its target.
+            joined = copy.deepcopy(relation)
+            joined.set("Id", f"docxToMdLink{len(relationships)}")
+            joined.set(
+                "Target",
+                urllib.parse.urlunsplit(
+                    (
+                        parsed.scheme,
+                        parsed.netloc,
+                        parsed.path,
+                        parsed.query,
+                        urllib.parse.quote(anchor, safe=""),
+                    )
+                ),
+            )
+            relationships.append(joined)
+            link.set(REL + "id", joined.get("Id", ""))
+            link.attrib.pop(WORD + "anchor")
+
+
 def _prepare_links(
     root: ET.Element,
     relationships: ET.Element,
@@ -1407,13 +1545,8 @@ def _prepare_links(
             kept.append(name)
     for node in list(root.iter(WORD + "bookmarkEnd")):
         parents[node].remove(node)
+    _retarget_links(root, relationships, paths, report)
     relations = {node.get("Id", ""): node for node in relationships}
-    for relation in relationships:
-        if relation.get("Type", "").endswith("/hyperlink"):
-            try:
-                relation.set("Target", rebase_link(relation.get("Target", ""), paths))
-            except ConversionError as error:
-                report.skipped_error("links", error, "hyperlink target", "; target kept as written")
     for link in list(root.iter(WORD + "hyperlink")):
         anchor = link.get(WORD + "anchor")
         relation = relations.get(link.get(REL + "id") or "")
@@ -1421,26 +1554,6 @@ def _prepare_links(
         try:
             parsed = _reference.split_uri(target)
         except ConversionError:
-            continue
-        if anchor and relation is not None and (parsed.path or parsed.scheme or parsed.netloc):
-            # A link to a place in another document: the fragment joins its target.
-            joined = copy.deepcopy(relation)
-            joined.set("Id", f"docxToMdLink{len(relationships)}")
-            joined.set(
-                "Target",
-                urllib.parse.urlunsplit(
-                    (
-                        parsed.scheme,
-                        parsed.netloc,
-                        parsed.path,
-                        parsed.query,
-                        urllib.parse.quote(anchor, safe=""),
-                    )
-                ),
-            )
-            relationships.append(joined)
-            link.set(REL + "id", joined.get("Id", ""))
-            link.attrib.pop(WORD + "anchor")
             continue
         local = anchor or (
             urllib.parse.unquote(parsed.fragment)
@@ -1476,24 +1589,44 @@ def _prepare_links(
     return kept
 
 
-def _paragraph_numbers(root: ET.Element) -> dict[ET.Element, int]:
+def _paragraph_numbers(
+    root: ET.Element, notes: Collection[ET.Element] = ()
+) -> dict[ET.Element, int]:
     """Each paragraph's index in document order outside text boxes, which warnings name it by;
-    a paragraph in a text box has the index of the paragraph that holds the text box."""
+    one in a text box or a note of *notes* has the index of the paragraph that holds the text
+    box or the note's reference, where Word numbers the note's fields."""
     numbers = {
         paragraph: index for index, paragraph in enumerate(_ooxml.scoped_iter(root, WORD + "p"))
     }
+    referred = {
+        (_NOTE_REFERENCES[note.tag], note.get(WORD + "id")): note
+        for part in notes
+        for note in part
+        if note.tag in _NOTE_REFERENCES
+    }
     for paragraph, index in list(numbers.items()):
-        for box in paragraph.iter(TEXT_BOX_CONTENT):
-            for inner in box.iter(WORD + "p"):
+        held = list(paragraph.iter(TEXT_BOX_CONTENT))
+        for tag in _NOTE_REFERENCES.values():
+            held.extend(
+                note
+                for reference in paragraph.iter(tag)
+                if (note := referred.get((tag, reference.get(WORD + "id")))) is not None
+            )
+        for container in held:
+            for inner in container.iter(WORD + "p"):
                 numbers.setdefault(inner, index)
     return numbers
 
 
-def _report_empty_sequences(root: ET.Element, report: TransformReport) -> None:
-    """Report each caption number, or other SEQ field, whose cached result shows nothing,
-    which it shows in Word until its author updates the fields, as the Markdown does."""
-    empty = _ooxml.empty_sequences(root)
-    numbers = _paragraph_numbers(root) if empty else {}
+def _report_empty_sequences(
+    texts: Collection[ET.Element], numbers: dict[ET.Element, int], report: TransformReport
+) -> None:
+    """Report each caption number, or other SEQ field, in *texts* whose cached result shows
+    nothing, which it shows in Word until its author updates the fields, as the Markdown does."""
+    empty = sorted(
+        (paragraph for text in texts for paragraph in _ooxml.empty_sequences(text)),
+        key=lambda paragraph: numbers.get(paragraph, -1),
+    )
     for paragraph in empty:
         where = f"paragraph {numbers[paragraph] + 1}" if paragraph in numbers else "the document"
         report.warn(
@@ -1504,11 +1637,15 @@ def _report_empty_sequences(root: ET.Element, report: TransformReport) -> None:
         )
 
 
-def _report_zero_references(root: ET.Element, report: TransformReport) -> None:
-    """Report each cross-reference to a paragraph number that shows 0, as Word gives the
-    number of a paragraph that has none; the Markdown keeps the 0, as Word shows it."""
-    found = _ooxml.zero_paragraph_references(root)
-    numbers = _paragraph_numbers(root) if found else {}
+def _report_zero_references(
+    texts: Collection[ET.Element], numbers: dict[ET.Element, int], report: TransformReport
+) -> None:
+    """Report each cross-reference in *texts* to a paragraph number that shows 0, as Word gives
+    the number of a paragraph that has none; the Markdown keeps the 0, as Word shows it."""
+    found = sorted(
+        (paragraph for text in texts for paragraph in _ooxml.zero_paragraph_references(text)),
+        key=lambda paragraph: numbers.get(paragraph, -1),
+    )
     for paragraph in found:
         where = f"paragraph {numbers[paragraph] + 1}" if paragraph in numbers else "the document"
         report.warn(
@@ -1518,11 +1655,12 @@ def _report_zero_references(root: ET.Element, report: TransformReport) -> None:
         )
 
 
-def _report_unlisted_captions(root: ET.Element, report: TransformReport) -> None:
+def _report_unlisted_captions(
+    root: ET.Element, numbers: dict[ET.Element, int], report: TransformReport
+) -> None:
     """Report each caption that a table of figures leaves out, or numbers otherwise than the
     caption does, as Word shows it until its author updates the table of figures."""
     found = _ooxml.unlisted_captions(root)
-    numbers = _paragraph_numbers(root) if found else {}
 
     def where(paragraph: ET.Element) -> str:
         return f"paragraph {numbers[paragraph] + 1}" if paragraph in numbers else "the document"
@@ -1544,22 +1682,50 @@ def _report_unlisted_captions(root: ET.Element, report: TransformReport) -> None
             )
 
 
-def _omit_empty_tables(root: ET.Element, report: TransformReport) -> None:
-    """Omit the tables that show nothing, and name each by the paragraph where it starts, or
-    by the one that holds the text box it is in, as for an empty heading."""
-    numbers = _paragraph_numbers(root)
+def _report_imported_documents(
+    texts: Collection[ET.Element], numbers: dict[ET.Element, int], report: TransformReport
+) -> None:
+    """Report each document imported into *texts*, a w:altChunk, which Pandoc drops, and name
+    it by the paragraph before it."""
+    for text in texts:
+        before: ET.Element | None = None
+        for node in text.iter():
+            if node.tag in _NOTE_REFERENCES:
+                # A note is where its reference is.
+                before = next(node.iter(WORD + "p"), None)
+            elif node.tag == WORD + "p":
+                before = node
+            elif node.tag == WORD + "altChunk":
+                where = (
+                    f"after paragraph {numbers[before] + 1}"
+                    if before in numbers
+                    else "at the start of the document"
+                )
+                report.warn(
+                    f"Word imported document (altChunk) {where}: not converted; omitted; save "
+                    "the document in Word",
+                    kind=IMPORTED_DOCUMENT,
+                )
+
+
+def _omit_empty_tables(
+    root: ET.Element, numbers: dict[ET.Element, int], report: TransformReport
+) -> None:
+    """Omit the tables that show nothing, and name each by the paragraph where it starts."""
     for table in _tables.omit_empty_tables(root):
         first = next(table.iter(WORD + "p"), None)
         where = f"paragraph {numbers[first] + 1}" if first in numbers else "the document"
         report.skipped("tables", _EMPTY_TABLE, f"{where}: {_EMPTY_TABLE}")
 
 
-def _prepare_tables(root: ET.Element, report: TransformReport) -> None:
+def _prepare_tables(
+    root: ET.Element, numbers: dict[ET.Element, int], report: TransformReport
+) -> None:
     """Give Pandoc tables it reads whole: a row without cells, which shows nothing, breaks
     the whole table, and a table without rows goes; a narrow first body row would narrow it.
     A table that shows nothing goes first, so that nothing else reports on it."""
     with transform(report, "tables"):
-        _omit_empty_tables(root, report)
+        _omit_empty_tables(root, numbers, report)
     for problem in _tables.canonicalize_horizontal_merges(root, strict=False):
         report.warn(
             f"Legacy horizontal table merge kept as written: {problem}",
@@ -1613,6 +1779,43 @@ def _plain_layout(root: ET.Element, styles: _Styles) -> None:
                 properties.remove(indent)
 
 
+def _mark_ruby(root: ET.Element, marker: str) -> None:
+    """Replace each Word phonetic guide, a w:ruby, which Pandoc drops with its text, with the
+    runs of its base text and its guide, between runs of *marker* for the tree."""
+    parents = {child: parent for parent in root.iter() for child in parent}
+    for run in [node for node in root.iter(WORD + "r") if node.find(WORD + "ruby") is not None]:
+        properties = run.find(WORD + "rPr")
+        pieces: list[ET.Element] = []
+        rest: ET.Element | None = None
+        for child in list(run):
+            if child.tag == WORD + "rPr":
+                continue
+            if child.tag == WORD + "ruby":
+                rest = None
+                base, guide = child.find(WORD + "rubyBase"), child.find(WORD + "rt")
+                shown = [] if base is None else list(base)
+                if guide is not None and _ooxml.word_text(guide).strip():
+                    shown = [
+                        _ooxml.word_run(marker + "B"),
+                        *shown,
+                        _ooxml.word_run(marker + "G"),
+                        *guide,
+                        _ooxml.word_run(marker + "E"),
+                    ]
+                pieces.extend(shown)
+                continue
+            # The run's other content keeps its place and its properties.
+            if rest is None:
+                rest = ET.Element(WORD + "r", run.attrib)
+                if properties is not None:
+                    rest.append(copy.deepcopy(properties))
+                pieces.append(rest)
+            rest.append(child)
+        holder = parents[run]
+        position = list(holder).index(run)
+        holder[position : position + 1] = pieces
+
+
 def _write_package(package: WordPackage, destination: Path, modified: dict[str, bytes]) -> None:
     pending = dict(modified)
     with zipfile.ZipFile(destination, "w") as archive:
@@ -1628,63 +1831,96 @@ def prepare_document(
     """Write the prepared copy of *package* to *work*; the report says what changed."""
     root = copy.deepcopy(package.root)
     relationships = copy.deepcopy(package.relationships)
+    notes = _read_notes(package)
+    parts = [_Part(package.document_part, root, relationships), *notes]
+    texts = [part.root for part in parts]
     styles = _Styles(package.styles)
     modified: dict[str, bytes] = {}
-    _ooxml.accept_view(root)
+    for text in texts:
+        _ooxml.accept_view(text)
+    # Warnings name paragraphs by these numbers, taken before any are moved, joined or omitted.
+    numbers = _paragraph_numbers(root, texts[1:])
+    _report_imported_documents(texts, numbers, report)
     with transform(report, "fields"):
-        problems, pages = _ooxml.normalize_hyperlink_fields(root, relationships)
-        for problem in problems:
-            report.skipped(
-                "links", "Word hyperlink field could not be decoded; kept as text", problem
-            )
-        report.applied("fields", "table-of-contents page number(s) dropped", pages)
-    _unlink_targetless_links(root, relationships, report)
+        for part in parts:
+            problems, pages = _ooxml.normalize_hyperlink_fields(part.root, part.relationships)
+            for problem in problems:
+                report.skipped(
+                    "links", "Word hyperlink field could not be decoded; kept as text", problem
+                )
+            report.applied("fields", "table-of-contents page number(s) dropped", pages)
+    for part in parts:
+        _unlink_targetless_links(part.root, part.relationships, report)
     bookmarks = {node.get(WORD + "name", "") for node in root.iter(WORD + "bookmarkStart")} - {""}
-    for name in _ooxml.unlink_missing_references(root, bookmarks):
-        report.skipped(
-            "links",
-            MISSING_BOOKMARK,
-            f"cross-reference to missing Word bookmark {name!r}; kept as plain text",
-        )
+    # A cross-reference in a note can also lead to a bookmark in a note.
+    noted = bookmarks | {
+        name
+        for text in texts[1:]
+        for node in text.iter(WORD + "bookmarkStart")
+        if (name := node.get(WORD + "name", ""))
+    }
+    for text, known in [(root, bookmarks), *((text, noted) for text in texts[1:])]:
+        for name in _ooxml.unlink_missing_references(text, known):
+            report.skipped(
+                "links",
+                MISSING_BOOKMARK,
+                f"cross-reference to missing Word bookmark {name!r}; kept as plain text",
+            )
     with transform(report, "fields"):
-        report.applied("fields", "simple field(s) kept", _ooxml.expand_simple_fields(root))
+        for text in texts:
+            report.applied("fields", "simple field(s) kept", _ooxml.expand_simple_fields(text))
         # Before the repairs unwrap the tables of figures, which span paragraphs.
-        _report_unlisted_captions(root, report)
-        repairs, kept = _ooxml.repair_fields(root)
-        for detail, count in repairs.items():
-            report.applied("fields", detail, count)
-        if kept:
-            numbers = _paragraph_numbers(root)
-            for number in sorted(numbers.get(paragraph, -1) + 1 for paragraph in kept):
-                where = f"paragraph {number}" if number else "the document"
-                report.skipped("fields", _HIDDEN_RESULT, f"{where}: {_HIDDEN_RESULT}")
-        _report_empty_sequences(root, report)
-        _report_zero_references(root, report)
-        report.applied("fields", "check box(es) shown", _ooxml.form_check_boxes(root))
-        report.applied("fields", "page number(s) kept as text", _ooxml.unlink_page_references(root))
+        _report_unlisted_captions(root, numbers, report)
+        kept: list[ET.Element] = []
+        for text in texts:
+            repairs, found = _ooxml.repair_fields(text)
+            for detail, count in repairs.items():
+                report.applied("fields", detail, count)
+            kept.extend(found)
+        for number in sorted(numbers.get(paragraph, -1) + 1 for paragraph in kept):
+            where = f"paragraph {number}" if number else "the document"
+            report.skipped("fields", _HIDDEN_RESULT, f"{where}: {_HIDDEN_RESULT}")
+        _report_empty_sequences(texts, numbers, report)
+        _report_zero_references(texts, numbers, report)
+        for text in texts:
+            report.applied("fields", "check box(es) shown", _ooxml.form_check_boxes(text))
+            report.applied(
+                "fields", "page number(s) kept as text", _ooxml.unlink_page_references(text)
+            )
     with transform(report, "hidden-text"):
-        report.applied("hidden-text", count=_ooxml.drop_hidden_text(root, package.styles))
+        report.applied(
+            "hidden-text",
+            count=sum(_ooxml.drop_hidden_text(text, package.styles) for text in texts),
+        )
     with transform(report, "spaces"):
-        report.applied("spaces", count=_ooxml.plain_spaces(root, package.styles))
+        report.applied(
+            "spaces", count=sum(_ooxml.plain_spaces(text, package.styles) for text in texts)
+        )
         report.applied(
             "spaces",
             "no-break hyphen(s) and left-to-right mark(s) made plain",
-            _ooxml.plain_hyphens_and_marks(root, package.styles),
+            _ooxml.plain_hyphens_and_marks(root, package.styles, *texts[1:]),
         )
     with transform(report, "underline"):
-        report.applied("underline", count=_ooxml.drop_redundant_underline(root, package.styles))
-        _ooxml.single_underlines(root)
+        report.applied(
+            "underline",
+            count=sum(_ooxml.drop_redundant_underline(text, package.styles) for text in texts),
+        )
+        _ooxml.single_underlines(*texts)
         styles.edited |= bool(_ooxml.single_underlines(styles.root))
-    # Pandoc reads only the first picture of a run, and none of its text.
-    _ooxml.split_drawing_runs(root)
-    _prepare_tables(root, report)
-    boxed = _text_boxes_after_paragraphs(root, report)
+    for text in texts:
+        # Pandoc reads only the first picture of a run, and none of its text.
+        _ooxml.split_drawing_runs(text)
+        _prepare_tables(text, numbers, report)
+    boxed = _text_boxes_after_paragraphs(root, numbers, report)
     numbered, unlabeled, levels, numbering = _list_numbering(package, styles, report)
     if numbering is not None:
         modified[package.numbering_part] = numbering
     with transform(report, "lists"):
         report.applied(
-            "lists", _UNLABELED_ITEMS, _unnumber_unlabeled(root, styles, unlabeled, levels)
+            "lists",
+            _UNLABELED_ITEMS,
+            sum(_unnumber_unlabeled(text, styles, unlabeled, levels) for text in texts),
         )
     parents = {child: parent for parent in root.iter() for child in parent}
 
@@ -1713,22 +1949,33 @@ def prepare_document(
     headings: list[ET.Element] = []
     title: ET.Element | None = None
     with transform(report, "headings"):
-        headings, title = _prepare_headings(root, styles, list_item, in_table, report)
+        headings, title = _prepare_headings(root, styles, list_item, in_table, numbers, report)
     with transform(report, "code"):
-        _prepare_code(root, styles, package, set(headings), list_item, report)
+        bodies = [*root.findall(WORD + "body"), *(note for text in texts[1:] for note in text)]
+        for body in bodies:
+            _prepare_code(body, styles, package, set(headings), list_item, numbers, report)
     images: dict[str, PreparedImage] = {}
     with transform(report, "images"):
-        images = _prepare_images(root, relationships, package, modified, report)
+        images = _prepare_images(root, relationships, package, modified, numbers, report)
+        for part in notes:
+            _choose_note_pictures(part, package, numbers, report)
     with transform(report, "lists"):
-        report.applied("lists", _LIST_GAPS, _join_split_lists(root, list_of))
+        report.applied("lists", _LIST_GAPS, sum(_join_split_lists(text, list_of) for text in texts))
     # Set before marking, so that the tree removes every marker even if marking fails.
     list_marker = LIST_MARKER + uuid.uuid4().hex.upper()
     with transform(report, "lists"):
-        _mark_list_content(root, styles, levels, list_of, boxed, list_marker, report)
+        _mark_list_content(root, styles, levels, list_of, boxed, list_marker, numbers, report)
     _report_drifted_bookmarks(root, report)
     bookmarks = _prepare_links(root, relationships, paths, report)
+    for part in notes:
+        _retarget_links(part.root, part.relationships, paths, report)
     _keep_metadata_in_body(root, styles, numbered, title)
-    _plain_layout(root, styles)
+    for text in texts:
+        _plain_layout(text, styles)
+    # Last, so that no step reads the markers as the document's text.
+    ruby_marker = RUBY_MARKER + uuid.uuid4().hex.upper()
+    for text in texts:
+        _mark_ruby(text, ruby_marker)
     probe = "DOCXTOMDBOOKMARKS" + uuid.uuid4().hex.upper()
     _probe_bookmarks(root, bookmarks, probe)
     modified[package.document_part] = _ooxml.word_xml_bytes(
@@ -1737,6 +1984,11 @@ def prepare_document(
     modified[package.relationships_part] = ET.tostring(
         relationships, encoding="utf-8", xml_declaration=True
     )
+    for part in notes:
+        modified[part.name] = _ooxml.word_xml_bytes(part.root, package.parts[part.name])
+        modified[relationships_part_of(part.name)] = ET.tostring(
+            part.relationships, encoding="utf-8", xml_declaration=True
+        )
     if styles.changed and package.styles_part in package.parts:
         modified[package.styles_part] = _ooxml.word_xml_bytes(
             styles.root, package.parts[package.styles_part]
@@ -1747,4 +1999,4 @@ def prepare_document(
         )
     prepared = work / "prepared.docx"
     _write_package(package, prepared, modified)
-    return PreparedDocument(prepared, images, probe, bookmarks, list_marker)
+    return PreparedDocument(prepared, images, probe, bookmarks, list_marker, ruby_marker)

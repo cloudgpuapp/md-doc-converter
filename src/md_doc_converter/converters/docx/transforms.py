@@ -83,6 +83,35 @@ def plain_arrows(blocks: list[JSONValue], report: TransformReport) -> None:
     report.applied("symbols", count=changed)
 
 
+# The HTML of each ruby marker. A browser that shows no ruby shows the guide in parentheses.
+_RUBY_HTML = {"B": "<ruby>", "G": "<rp>(</rp><rt>", "E": "</rt><rp>)</rp></ruby>"}
+
+
+def write_ruby(blocks: list[JSONValue], marker: str) -> None:
+    """Write each Word phonetic guide marked with *marker* as HTML ruby; in a code block, which
+    holds no HTML, its guide is in parentheses."""
+    if not marker:
+        return
+    pattern = re.compile(re.escape(marker) + "([BGE])")
+    plain = {"B": "", "G": "(", "E": ")"}
+
+    def inline(element: Element) -> list[Element]:
+        if element["t"] != "Str" or marker not in _tree.text(element["c"]):
+            return [element]
+        pieces = pattern.split(_tree.text(element["c"]))
+        return [
+            _tree.raw_inline("html", _RUBY_HTML[piece]) if index % 2 else _tree.string(piece)
+            for index, piece in enumerate(pieces)
+            if index % 2 or piece
+        ]
+
+    _tree.rewrite(blocks, inline=inline)
+    for element in _tree.walk(blocks):
+        if element["t"] == "CodeBlock":
+            content = _tree.items(element["c"])
+            content[1] = pattern.sub(lambda match: plain[match.group(1)], _tree.text(content[1]))
+
+
 def unwrap_containers(blocks: list[JSONValue]) -> None:
     """Keep the content of the figures, divs, spans and small caps that Markdown cannot hold.
 
@@ -270,8 +299,12 @@ def merge_code(blocks: list[JSONValue]) -> None:
 
 
 def _shows(value: JSONValue) -> bool:
-    """Whether *value* shows text, an image, or a note's number."""
-    return _tree.shows_something(value) or any(found["t"] == "Note" for found in _tree.walk(value))
+    """Whether *value* shows text, an image, or a note's number, or holds a block of raw GFM,
+    such as fenced code."""
+    return _tree.shows_something(value) or any(
+        found["t"] == "Note" or (found["t"] == "RawBlock" and _tree.items(found["c"])[0] == "gfm")
+        for found in _tree.walk(value)
+    )
 
 
 def tidy_links(blocks: list[JSONValue]) -> None:

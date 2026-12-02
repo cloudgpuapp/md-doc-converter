@@ -1766,6 +1766,31 @@ def test_bookmarks_in_leading_title_paragraphs_keep_their_position(convert: Conv
     assert "checks:" not in warnings
 
 
+@pytest.mark.parametrize(
+    ("mark", "attributes"),
+    [
+        pytest.param("bookmarkStart", {"id": "5", "name": "Start"}, id="bookmark"),
+        pytest.param("commentRangeStart", {"id": "5"}, id="comment"),
+        pytest.param("permStart", {"id": "5", "edGrp": "everyone"}, id="permission"),
+        pytest.param("proofErr", {"type": "spellStart"}, id="proofing-mark"),
+        pytest.param("moveToRangeStart", {"id": "5", "name": "move5"}, id="move"),
+    ],
+)
+def test_leading_metadata_paragraphs_after_range_markup_are_kept(
+    convert: Converter, mark: str, attributes: dict[str, str]
+) -> None:
+    result, _stats = convert(
+        [
+            ET.Element(W + mark, {W + name: value for name, value in attributes.items()}),
+            paragraph("12 March", "Date"),
+            paragraph("Overview", "Heading1"),
+            paragraph("Text."),
+        ],
+        styles=(word_style("Date"),),
+    )
+    assert result == "12 March\n\n# Overview\n\nText.\n"
+
+
 def test_word_line_breaks_are_hard_line_breaks(convert: Converter) -> None:
     # A Markdown heading is one line, so a line break in one is a space.
     def broken(*parts: ET.Element | str, style: str | None = None) -> ET.Element:
@@ -2084,6 +2109,191 @@ def test_an_image_in_a_footnote_is_published(convert: Converter, tmp_path: Path)
     assert [path.read_bytes() for path in (tmp_path / ".images" / "Synthetic Guide").iterdir()] == [
         PNG
     ]
+
+
+def test_footnotes_and_endnotes_are_prepared_as_the_body_is(
+    convert: Converter, tmp_path: Path
+) -> None:
+    (tmp_path / "spec.txt").write_text("Spec\n", encoding="utf-8")
+
+    def noted(text: str, kind: str) -> ET.Element:
+        result = paragraph(text)
+        ET.SubElement(ET.SubElement(result, W + "r"), W + f"{kind}Reference", {W + "id": "1"})
+        return result
+
+    footnotes = ET.Element(W + "footnotes")
+    ET.SubElement(footnotes, W + "footnote", {W + "id": "1"}).extend(
+        [
+            paragraph_of(
+                _ooxml.word_run("Shown"),
+                formatted(_ooxml.word_run(" hidden"), "vanish"),
+                _ooxml.word_run(", as Figure "),
+                *field(" SEQ Figure \\* ARABIC ", "2", simple=True),
+                _ooxml.word_run(" shows."),
+            ),
+            hyperlink("The spec", relation="spec"),
+            paragraph_of(_ooxml.word_run("Figure "), *field(" SEQ Figure \\* ARABIC ")),
+        ]
+    )
+    endnotes = ET.Element(W + "endnotes")
+    ET.SubElement(endnotes, W + "endnote", {W + "id": "1"}).append(
+        paragraph_of(
+            _ooxml.word_run("Set "),
+            code_run("ctrl_reg"),
+            formatted(_ooxml.word_run(" hidden"), "vanish"),
+        )
+    )
+    note_relations = ET.Element(_ooxml.PACKAGE_REL + "Relationships")
+    ET.SubElement(
+        note_relations,
+        _ooxml.PACKAGE_REL + "Relationship",
+        {
+            "Id": "spec",
+            "Type": R[1:-1] + "/hyperlink",
+            "Target": "spec.txt",
+            "TargetMode": "External",
+        },
+    )
+    result, _report, warnings = convert.reported(
+        [
+            noted("Text", "footnote"),
+            paragraph_of(
+                _ooxml.word_run("Figure "),
+                *field(" SEQ Figure \\* ARABIC "),
+                _ooxml.word_run(": Clock tree"),
+            ),
+            noted("More", "endnote"),
+        ],
+        output=tmp_path / "wiki" / "Guide.md",
+        relations=(
+            ("notes", "footnotes", "footnotes.xml", "Internal"),
+            ("ends", "endnotes", "endnotes.xml", "Internal"),
+        ),
+        extras={
+            "word/footnotes.xml": _ooxml.word_xml_bytes(footnotes),
+            "word/_rels/footnotes.xml.rels": _ooxml.word_xml_bytes(note_relations),
+            "word/endnotes.xml": _ooxml.word_xml_bytes(endnotes),
+        },
+    )
+    assert result == (
+        "Text[^1]\n\nFigure : Clock tree\n\nMore[^2]\n\n"
+        "[^1]: Shown, as Figure 2 shows.\n\n    [The spec](../spec.txt)\n\n    Figure\n\n"
+        "[^2]: Set `ctrl_reg`\n"
+    )
+    assert [line for line in warnings.splitlines() if "(SEQ field)" in line] == [
+        f"docx-to-md: warning: fields: paragraph {number}: Word caption number (SEQ field) "
+        "shows nothing until the fields are updated; see Updating the fields in Word, in "
+        "md-doc-converter's Word conversion guide"
+        for number in (1, 2)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("kind", "text", "definition"),
+    [
+        pytest.param("footnote", "", ":\n\n    ```text\n    make all\n    ```", id="footnote"),
+        pytest.param("endnote", "", ":\n\n    ```text\n    make all\n    ```", id="endnote"),
+        pytest.param(
+            "footnote", "Run:", ": Run:\n\n    ```text\n    make all\n    ```", id="text-and-code"
+        ),
+    ],
+)
+def test_monospace_text_in_a_note_is_a_code_block_in_it(
+    kind: str, text: str, definition: str, convert: Converter
+) -> None:
+    # Word starts a note with its mark and a space.
+    mark = ET.Element(W + "r")
+    ET.SubElement(ET.SubElement(mark, W + "rPr"), W + "rStyle", {W + "val": "NoteReference"})
+    ET.SubElement(mark, W + f"{kind}Ref")
+    code = code_run("make all")
+    content = (
+        [paragraph_of(mark, _ooxml.word_run(" "), _ooxml.word_run(text)), paragraph_of(code)]
+        if text
+        else [paragraph_of(mark, _ooxml.word_run(" "), code)]
+    )
+    noted = paragraph("Build")
+    ET.SubElement(ET.SubElement(noted, W + "r"), W + f"{kind}Reference", {W + "id": "1"})
+    notes = ET.Element(W + f"{kind}s")
+    ET.SubElement(notes, W + kind, {W + "id": "1"}).extend(content)
+    result, _report, warnings = convert.reported(
+        [paragraph("Text"), noted],
+        relations=(("notes", f"{kind}s", f"{kind}s.xml", "Internal"),),
+        extras={f"word/{kind}s.xml": _ooxml.word_xml_bytes(notes)},
+    )
+    assert result == f"Text\n\nBuild[^1]\n\n[^1]{definition}\n"
+    assert "without text" not in warnings
+
+
+def test_a_note_s_picture_takes_its_copy_when_its_svg_version_has_a_script(
+    convert: Converter,
+) -> None:
+    content = image("png")
+    blip = content.find(f".//{_ooxml.DRAWING}blip")
+    assert blip is not None
+    extension = ET.SubElement(
+        ET.SubElement(blip, _ooxml.DRAWING + "extLst"), _ooxml.DRAWING + "ext"
+    )
+    ET.SubElement(extension, _ooxml.SVG_DRAWING + "svgBlip", {R + "embed": "svg"})
+    noted = paragraph("Text")
+    ET.SubElement(ET.SubElement(noted, W + "r"), W + "footnoteReference", {W + "id": "1"})
+    notes = ET.Element(W + "footnotes")
+    ET.SubElement(notes, W + "footnote", {W + "id": "1"}).append(content)
+    note_relations = ET.Element(_ooxml.PACKAGE_REL + "Relationships")
+    for identity, target in (("png", "media/fallback.png"), ("svg", "media/vector.svg")):
+        ET.SubElement(
+            note_relations,
+            _ooxml.PACKAGE_REL + "Relationship",
+            {"Id": identity, "Type": R[1:-1] + "/image", "Target": target},
+        )
+    result, report, _warnings = convert.reported(
+        [noted],
+        relations=(("notes", "footnotes", "footnotes.xml", "Internal"),),
+        media={
+            "fallback.png": PNG,
+            "vector.svg": SVG.replace(b"<path", b"<script>alert(1)</script><path"),
+        },
+        extras={
+            "word/footnotes.xml": _ooxml.word_xml_bytes(notes),
+            "word/_rels/footnotes.xml.rels": _ooxml.word_xml_bytes(note_relations),
+        },
+    )
+    assert result == "Text[^1]\n\n[^1]: ![Diagram](.images/Synthetic%20Guide/fallback.png)\n"
+    # The copy worked out: a detail, which only --verbose shows.
+    assert any("SVG contains script" in finding for finding in report.findings)
+
+
+@pytest.mark.parametrize(
+    ("depth", "definition"),
+    [
+        pytest.param(_ooxml.MAX_DEPTH, "Shown", id="at-the-limit"),
+        # Pandoc shows hidden text.
+        pytest.param(5_000, "Shown hidden", id="far-over"),
+    ],
+)
+def test_notes_nested_too_deeply_to_prepare_are_left_as_pandoc_reads_them(
+    depth: int, definition: str, convert: Converter
+) -> None:
+    # The recursive steps have room for as many levels as the body may have, and not many more.
+    noted = paragraph("Text")
+    ET.SubElement(ET.SubElement(noted, W + "r"), W + "footnoteReference", {W + "id": "1"})
+    notes = ET.Element(W + "footnotes")
+    ET.SubElement(notes, W + "footnote", {W + "id": "1"}).append(
+        paragraph_of(_ooxml.word_run("Shown"), formatted(_ooxml.word_run(" hidden"), "vanish"))
+    )
+    # The notes, the note and the paragraph hold the tags; the deepest element is the w:vanish
+    # in the properties of the hidden run.
+    tags = depth - 6
+    deep = (
+        _ooxml.word_xml_bytes(notes)
+        .replace(b"<w:r>", b'<w:smartTag w:element="place">' * tags + b"<w:r>")
+        .replace(b"</w:r>", b"</w:r>" + b"</w:smartTag>" * tags)
+    )
+    result, _stats = convert(
+        [noted],
+        relations=(("notes", "footnotes", "footnotes.xml", "Internal"),),
+        extras={"word/footnotes.xml": deep},
+    )
+    assert result == f"Text[^1]\n\n[^1]: {definition}\n"
 
 
 def test_check_box_form_fields_show_their_state(convert: Converter) -> None:
@@ -2633,6 +2843,26 @@ def test_a_level_6_heading_under_the_word_title_becomes_a_paragraph(convert: Con
         "the title; kept as a paragraph" in warnings
     )
     assert report.status("checks") == "applied"
+
+
+def test_headings_in_tables_move_down_below_the_word_title(convert: Converter) -> None:
+    result, report, _warnings = convert.reported(
+        [
+            paragraph("Cache Controller", "Title"),
+            paragraph("Overview", "Heading1"),
+            table(
+                row(cell(paragraph("Register map", "Heading1"), "Fields"), cell("Bits")),
+                row(cell("a"), cell("b")),
+            ),
+        ],
+        styles=(word_style("Title"),),
+    )
+    assert result == (
+        "# Cache Controller\n\n## Overview\n\n<table>\n<tbody>\n<tr>\n"
+        "<td><h2>Register map</h2>\n<p>Fields</p></td>\n<td>Bits</td>\n</tr>\n<tr>\n"
+        "<td>a</td>\n<td>b</td>\n</tr>\n</tbody>\n</table>\n"
+    )
+    assert "  title: applied (2 heading(s) moved down one level)" in report.summary()
 
 
 def test_a_word_title_and_a_heading_of_the_same_text_keep_their_ids(convert: Converter) -> None:
@@ -3194,6 +3424,40 @@ def test_text_boxes_are_reported_without_stopping_conversion(convert: Converter)
         "VML text box: no embedded image; its text is kept after its paragraph": 1,
     }
     assert "DrawingML text box at paragraph 2: no embedded image" in warnings
+
+
+def test_warnings_number_paragraphs_as_the_document_has_them(convert: Converter) -> None:
+    # The preparation moves the text box's paragraphs and joins the code's.
+    boxed = text_box("Label one", legacy=True)
+    next(boxed.iter(_ooxml.TEXT_BOX_CONTENT)).append(paragraph("Label two"))
+    _result, _report, warnings = convert.reported(
+        [
+            boxed,
+            paragraph_of(_ooxml.word_run("Table "), *field(" SEQ Table \\* ARABIC ")),
+            paragraph("", "Heading1"),
+            image("art", alt=None),
+            numbered("Build", 0),
+            numbered("Compile", 1),
+            paragraph_of(code_run("make all")),
+            paragraph_of(code_run("make test")),
+            numbered("Test", 1),
+        ],
+        relations=(("art", "image", "media/art.png", "Internal"),),
+        media={"art.png": PNG},
+        extras={"word/numbering.xml": numbering_xml("decimal", 1, indent=720)},
+    )
+    places = [
+        re.sub(r"(paragraph \d+).*", r"\1", line.removeprefix("docx-to-md: warning: "))
+        for line in warnings.splitlines()
+        if re.search(r"paragraph \d+", line)
+    ]
+    assert places == [
+        "fields: paragraph 2",
+        "images: VML text box at paragraph 1",
+        "headings: paragraph 3",
+        "lists: paragraph 7",
+        "Unresolved alt text: word/media/art.png at source paragraph 4",
+    ]
 
 
 def _labels(*texts: str) -> list[ET.Element]:
@@ -4383,6 +4647,59 @@ def test_sub_sup_mark_and_u_keep_tables_and_links_markdown(convert: Converter) -
     assert report.status("checks") == "applied"
 
 
+def test_bidirectional_text_and_phonetic_guides_keep_their_text(convert: Converter) -> None:
+    def ruby(
+        base: str, guide: str, text: Callable[[str], ET.Element] = _ooxml.word_run
+    ) -> ET.Element:
+        result = ET.Element(W + "r")
+        container = ET.SubElement(result, W + "ruby")
+        ET.SubElement(container, W + "rubyPr")
+        ET.SubElement(container, W + "rt").append(text(guide))
+        ET.SubElement(container, W + "rubyBase").append(text(base))
+        return result
+
+    directions = paragraph("Start ")
+    for tag in ("dir", "bdo"):
+        ET.SubElement(directions, W + tag, {W + "val": "ltr"}).append(_ooxml.word_run(f"in {tag} "))
+    directions.append(_ooxml.word_run("end."))
+    result, _report, warnings = convert.reported(
+        [
+            directions,
+            paragraph_of(
+                _ooxml.word_run("Read "), ruby("漢字", "かんじ"), _ooxml.word_run(" aloud.")
+            ),
+            paragraph_of(code_run("x = "), ruby("字", "じ", code_run), code_run(";")),
+            table(
+                row(cell("Term"), cell("Reading"), header=True),
+                row(cell(paragraph_of(ruby("字", "じ"))), cell("ji")),
+            ),
+        ]
+    )
+    assert result == (
+        "Start in dir in bdo end.\n\n"
+        "Read <ruby>漢字<rp>(</rp><rt>かんじ</rt><rp>)</rp></ruby> aloud.\n\n"
+        "```text\nx = 字(じ);\n```\n\n"
+        "| Term | Reading |\n| --- | --- |\n"
+        "| <ruby>字<rp>(</rp><rt>じ</rt><rp>)</rp></ruby> | ji |\n"
+    )
+    assert warnings == ""
+
+
+def test_a_document_imported_into_the_document_is_reported(convert: Converter) -> None:
+    result, report, warnings = convert.reported(
+        [paragraph("Before"), ET.Element(W + "altChunk", {R + "id": "chunk"}), paragraph("After")],
+        relations=(("chunk", "aFChunk", "chunk.htm", "Internal"),),
+        extras={"word/chunk.htm": b"<html><body><p>Imported</p></body></html>"},
+    )
+    assert result == "Before\n\nAfter\n"
+    assert (
+        "docx-to-md: warning: Word imported document (altChunk) after paragraph 1: not "
+        "converted; omitted; save the document in Word"
+    ) in warnings
+    assert report.kinds[_prepare.IMPORTED_DOCUMENT] == 1
+    assert report.sections[_prepare.IMPORTED_DOCUMENT] == "word"
+
+
 def test_brackets_stay_escaped_only_where_they_could_be_read_differently(
     convert: Converter,
 ) -> None:
@@ -4501,6 +4818,22 @@ def test_strict_open_xml_converts_as_the_transitional_form_does(
         )
     _pipeline.convert_docx(source, replace_generated=True)
     assert source.with_suffix(".md").read_text(encoding="utf-8") == transitional
+
+
+def test_a_transitional_document_keeps_the_strict_namespaces_that_it_names(
+    convert: Converter,
+) -> None:
+    result, _stats = convert(
+        [
+            paragraph("Elements are in http://purl.oclc.org/ooxml/wordprocessingml/main."),
+            hyperlink("Drawings", relation="site"),
+        ],
+        relations=(("site", "hyperlink", "http://purl.oclc.org/ooxml/drawingml/main", "External"),),
+    )
+    assert result == (
+        "Elements are in <http://purl.oclc.org/ooxml/wordprocessingml/main>.\n\n"
+        "[Drawings](http://purl.oclc.org/ooxml/drawingml/main)\n"
+    )
 
 
 def test_accepted_view_and_package_metadata_are_consistent(source: Path, tmp_path: Path) -> None:
