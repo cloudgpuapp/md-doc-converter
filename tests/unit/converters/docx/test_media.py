@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import json
+import unicodedata
 from collections.abc import Callable, Collection
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from xml.etree import ElementTree as ET
@@ -138,8 +139,8 @@ class FakeDrawingTools:
         return [Path(source).stem for source in call[call.index("--outdir") + 2 :]]
 
 
-# Each drawing's result, as text, or a PNG, and the findings about its conversion, by name.
-Results = dict[str, tuple[str | bytes, list[str]]]
+# Each drawing's result and the findings about its conversion, by name.
+Results = dict[str, tuple[str | bytes | _media.NotInstalled, list[str]]]
 Convert = Callable[..., tuple[Results, FakeDrawingTools]]
 
 
@@ -147,7 +148,7 @@ Convert = Callable[..., tuple[Results, FakeDrawingTools]]
 def convert(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> Convert:
     """Convert one synthetic drawing per name in *outputs* with the native tools faked;
     *missing* names tools that are not installed, and *failing* makes LibreOffice's run fail
-    after its exports. Return each result, as text or a PNG's bytes, and the fakes."""
+    after its exports. Return each result and the fakes."""
 
     def run(
         outputs: dict[str, Outputs], *, missing: Collection[str] = (), failing: bool = False
@@ -494,25 +495,26 @@ def test_a_failed_conversion_affects_only_its_drawing(
 
 def test_missing_office_is_a_clear_conditional_failure(convert: Convert) -> None:
     results, tools = convert({"a": {}, "b": {}}, missing=("libreoffice", "soffice"))
-    for result, findings in results.values():
-        assert isinstance(result, str)
-        assert "requires LibreOffice" in result
-        assert findings == []
+    assert results == {name: (_media.NotInstalled("LibreOffice", 1), []) for name in ("a", "b")}
     assert tools.calls == []
 
 
 @pytest.mark.parametrize(
-    ("missing", "tools"),
+    ("missing", "programs"),
     [
-        pytest.param(("pdftocairo",), "pdftocairo and pdfinfo", id="no-poppler"),
-        pytest.param(("pdfinfo",), "pdfinfo", id="no-pdfinfo"),
+        pytest.param(
+            ("pdftocairo",),
+            _media.NotInstalled("Poppler's pdftocairo and pdfinfo", 2),
+            id="no-poppler",
+        ),
+        pytest.param(("pdfinfo",), _media.NotInstalled("Poppler's pdfinfo", 1), id="no-pdfinfo"),
     ],
 )
 def test_missing_poppler_is_a_clear_conditional_failure(
-    missing: tuple[str, ...], tools: str, convert: Convert
+    missing: tuple[str, ...], programs: _media.NotInstalled, convert: Convert
 ) -> None:
     results, fakes = convert({"a": {}}, missing=missing)
-    assert results == {"a": (f"EMF conversion requires Poppler's {tools}; other images do not", [])}
+    assert results == {"a": (programs, [])}
     assert fakes.calls == []
 
 
@@ -811,6 +813,31 @@ def test_an_image_is_written_only_as_a_file_of_its_own_in_the_images_folder(
     finally:
         stager.close()
     assert written == []
+
+
+@pytest.mark.parametrize(
+    ("name", "published"),
+    [
+        pytest.param("café.png", "café-2.png", id="decomposed"),
+        pytest.param("CAFÉ.PNG", "CAFÉ-2.PNG", id="decomposed-upper-case"),
+    ],
+)
+def test_image_names_that_differ_only_in_unicode_normalization_do_not_collide(
+    name: str, published: str, tmp_path: Path
+) -> None:
+    composed = PurePosixPath(unicodedata.normalize("NFC", "café.png"))
+    decomposed = PurePosixPath(unicodedata.normalize("NFD", name))
+    stager = _media.ImageStager(tmp_path, _package({}))
+    report = TransformReport()
+    try:
+        first = stager.publish("part:a", b"first", composed, report)
+        second = stager.publish("part:b", b"second", decomposed, report)
+    finally:
+        stager.close()
+    expected = PurePosixPath(unicodedata.normalize("NFC", published))
+    assert (first, second) == (composed, expected)
+    assert (stager.root / composed).read_bytes() == b"first"
+    assert (stager.root / expected).read_bytes() == b"second"
 
 
 def test_svg_css_resource_fragments_must_exist(tmp_path: Path) -> None:

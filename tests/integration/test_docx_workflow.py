@@ -13,6 +13,7 @@ import sysconfig
 import tempfile
 import threading
 import time
+import unicodedata
 import zipfile
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -3446,6 +3447,18 @@ def test_media_with_same_basename_in_distinct_package_paths_are_not_flattened(
     assert "/two/image.png" in result
 
 
+def test_an_image_name_is_published_in_one_unicode_form(convert: Converter, tmp_path: Path) -> None:
+    decomposed = unicodedata.normalize("NFD", "café.png")
+    result, _stats = convert(
+        [image()],
+        relations=(("image", "image", f"media/{decomposed}", "Internal"),),
+        media={decomposed: PNG},
+    )
+    assert "](.images/Synthetic%20Guide/caf%C3%A9.png)" in result
+    published = tmp_path / ".images" / "Synthetic Guide"
+    assert [path.name for path in published.iterdir()] == [unicodedata.normalize("NFC", "café.png")]
+
+
 def test_missing_media_is_dropped_and_reported(convert: Converter) -> None:
     result, report, warnings = convert.reported(
         [paragraph("Before"), image(), paragraph("After")],
@@ -3659,6 +3672,70 @@ def test_libreoffice_output_that_is_not_utf_8_fails_only_the_drawings(
     }
     assert "diagram.emf: EMF-to-PDF conversion failed: Error: C:/Users/Jos\ufffd/a.emf" in warnings
     assert report.status("checks") == "applied"
+
+
+@pytest.mark.parametrize(
+    ("missing", "programs", "pronoun"),
+    [
+        pytest.param({"libreoffice"}, "LibreOffice is not installed", "it", id="libreoffice"),
+        pytest.param(
+            {"libreoffice", "pdftocairo", "pdfinfo", "pdftotext"},
+            "LibreOffice and Poppler's pdftocairo and pdfinfo are not installed",
+            "them",
+            id="libreoffice-and-poppler",
+        ),
+    ],
+)
+def test_a_missing_program_is_one_warning_that_the_summary_does_not_count(
+    missing: set[str],
+    programs: str,
+    pronoun: str,
+    convert: Converter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def poppler(command: str) -> str | None:
+        return None if command in missing else f"/test/{command}"
+
+    monkeypatch.setattr(
+        executables, "libreoffice", lambda: None if "libreoffice" in missing else "/test/soffice"
+    )
+    monkeypatch.setattr(executables, "poppler", poppler)
+    # The body's drawings convert in the background, and the note's when it is published.
+    notes = ET.Element(W + "footnotes")
+    ET.SubElement(notes, W + "footnote", {W + "id": "1"}).append(image("noted"))
+    note_relations = (
+        f'<Relationships xmlns="{_ooxml.PACKAGE_REL[1:-1]}"><Relationship Id="noted" '
+        f'Type="{R[1:-1]}/image" Target="media/fourth.emf"/></Relationships>'
+    )
+    result, report, warnings = convert.reported(
+        [image("first"), image("second"), image("wmf"), _noted(paragraph("Text"), 1)],
+        relations=(
+            ("first", "image", "media/first.emf", "Internal"),
+            ("second", "image", "media/second.emf", "Internal"),
+            ("wmf", "image", "media/third.wmf", "Internal"),
+            ("notes", "footnotes", "footnotes.xml", "Internal"),
+        ),
+        media={
+            "first.emf": synthetic_emf(1),
+            "second.emf": synthetic_emf(2),
+            "third.wmf": b"synthetic WMF",
+            "fourth.emf": synthetic_emf(4),
+        },
+        extras={
+            "word/footnotes.xml": _ooxml.word_xml_bytes(notes),
+            "word/_rels/footnotes.xml.rels": note_relations.encode(),
+        },
+    )
+    assert warnings == (
+        f"docx-to-md: warning: {programs}, so EMF and WMF drawings are published as they are, "
+        f"which browsers do not show; md-doc-converter doctor says how to install {pronoun}\n"
+    )
+    assert f"image-conversion: third.wmf: published as WMF: {programs}" in report.findings
+    assert f"image-conversion: fourth.emf: published as EMF: {programs}" in report.findings
+    assert report.issues() == []
+    assert "](.images/Synthetic%20Guide/first.emf)" in result
+    assert "](.images/Synthetic%20Guide/third.wmf)" in result
+    assert "[^1]: ![Diagram](.images/Synthetic%20Guide/fourth.emf)" in result
 
 
 def test_wmf_drawings_are_converted_like_emf(
@@ -4160,6 +4237,71 @@ def test_a_failing_layer_is_reported_and_the_rest_is_published(
     assert report.status("cleanup") == "not applied"
     assert report.records["cleanup"].failure == "RuntimeError: synthetic layer failure"
     assert report.status("checks") == "applied"
+
+
+def _fail_at_table(number: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make the tables transform fail at its *number*th table, with an error that it does not
+    catch for that table alone."""
+    rendered: list[ET.Element] = []
+    render = _tables.render_source_table
+
+    def fail(source: ET.Element, notes: re.Pattern[str] | None = None) -> _models.TableRendering:
+        rendered.append(source)
+        if len(rendered) == number:
+            raise RuntimeError("synthetic table failure")
+        return render(source, notes)
+
+    monkeypatch.setattr(_tables, "render_source_table", fail)
+
+
+@pytest.mark.parametrize(
+    ("failing", "status"),
+    [
+        pytest.param(1, "not applied", id="first-table"),
+        pytest.param(2, "partial", id="second-table"),
+    ],
+)
+def test_a_failing_tables_transform_keeps_the_equations_in_tables(
+    failing: int, status: str, convert: Converter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def equation_table() -> ET.Element:
+        formula = ET.Element(M + "oMath")
+        ET.SubElement(ET.SubElement(formula, M + "r"), M + "t").text = "x+1"
+        return table(row(cell("Name"), cell("Value")), row(cell("a"), cell(paragraph_of(formula))))
+
+    _fail_at_table(failing, monkeypatch)
+    result, report, _warnings = convert.reported(
+        [equation_table(), paragraph("Between"), equation_table()]
+    )
+    assert result.count("$`x + 1`$") == 2, result
+    assert "DOCXTOMDCELL" not in result
+    assert report.status("tables") == status
+    assert report.records["tables"].failure == "RuntimeError: synthetic table failure"
+    assert report.status("checks") == "applied"
+
+
+def test_a_table_written_before_the_tables_transform_fails_keeps_its_notes_and_equations(
+    convert: Converter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    formula = ET.Element(M + "oMath")
+    ET.SubElement(ET.SubElement(formula, M + "r"), M + "t").text = "x+1"
+    _fail_at_table(2, monkeypatch)
+    result, report, _warnings = convert.reported(
+        [
+            # The heading keeps the first table HTML.
+            table(
+                row(cell(_noted(paragraph("Scope", "Heading2"), 1)), cell("x")),
+                row(cell(_noted(paragraph_of(formula), 2)), cell("y")),
+            ),
+            table(row(cell("Name"), cell("Value")), row(cell("a"), cell("b"))),
+        ],
+        relations=(("notes", "footnotes", "footnotes.xml", "Internal"),),
+        extras=_footnotes("Scope note", "Equation note"),
+    )
+    assert "<td>\n\n$`x + 1`$[^1]\n\n</td>" in result
+    assert "</table>\n\n<sup>a</sup> Scope note\n" in result
+    assert result.endswith("\n[^1]: Equation note\n")
+    assert report.status("tables") == "partial"
 
 
 def test_heading_level_seven_is_kept_as_a_paragraph(convert: Converter) -> None:
