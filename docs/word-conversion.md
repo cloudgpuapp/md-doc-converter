@@ -126,6 +126,8 @@ bookmark, and the figure's alt text is its caption's title.
   folder; one to a file or folder that does not exist stays as Word wrote it
   (reported). One that no relative path leads to, such as on another drive,
   names its absolute path, which works only on this computer (reported).
+- On Windows, a link to a file on another computer's share stays as Word wrote
+  it, unchecked (reported).
 - A link to a Word bookmark, such as a cross-reference, leads to the heading
   the bookmark marks, or else to the section that holds it (reported).
 - A table-of-contents entry or cross-reference whose bookmark starts before
