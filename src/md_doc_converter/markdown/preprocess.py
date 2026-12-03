@@ -51,28 +51,77 @@ def remove_html_comments(
         stats["comments removed"] += removed
 
 
+class _Unset:
+    pass
+
+
+_UNSET = _Unset()
+
+
+def _is_repo_rooted(path: str) -> bool:
+    """Whether *path* starts with ``/`` as a repository-root path, not a Windows drive URL."""
+    if not path.startswith("/") or not path.lstrip("/"):
+        return False
+    return not (file_paths.WINDOWS and Path(file_paths.file_path(path)).drive)
+
+
+def _git_root_for_dir(directory: Path) -> Path | None:
+    """The Git work tree holding *directory*, spelled to match *directory* when possible."""
+    if not os.path.isdir(str(directory)):  # noqa: PTH112
+        return None
+    top = _git_toplevel(directory)
+    if top is None:
+        return None
+    identity = _identity(top)
+    return next(
+        (parent for parent in (directory, *directory.parents) if _identity(parent) == identity),
+        top,
+    )
+
+
+def _resolve_repo_root(source_path: str | None, repo_root: Path | _Unset | None) -> Path | None:
+    if not isinstance(repo_root, _Unset):
+        return repo_root
+    if source_path is None:
+        return None
+    return _git_root_for_dir(Path(source_path).parent)
+
+
 def resolve_relative_paths(
-    document: MarkdownDocument, source_path: str | None, stats: Counter[str]
+    document: MarkdownDocument,
+    source_path: str | None,
+    stats: Counter[str],
+    *,
+    repo_root: Path | _Unset | None = _UNSET,
 ) -> None:
     """Resolve local link/image URL paths without changing titles, queries or fragments."""
     if source_path is None:
         return
 
     source_dir = os.path.dirname(source_path)  # noqa: PTH120
-    if not source_dir:
+    resolved_root = _resolve_repo_root(source_path, repo_root)
+    if not source_dir and resolved_root is None:
         return
     # Link targets are URL paths. Encode filesystem characters without decoding
     # reserved URL delimiters.
-    directory = file_paths.url_path(source_dir)
+    directory = file_paths.url_path(source_dir) if source_dir else ""
+    root_url = file_paths.url_path(str(resolved_root)) if resolved_root is not None else None
 
     def _resolve(target: str, _image: bool) -> str:
         url = urlsplit(target)
-        if url.scheme or url.netloc or not url.path or url.path.startswith("/"):
+        if url.scheme or url.netloc or not url.path:
             return target
-        # A path on another share, such as \\server\share\chart.png on Windows, is not relative.
-        if file_paths.elsewhere(file_paths.file_path(url.path), source_path):
-            return target
-        resolved = posixpath.normpath(posixpath.join(directory, url.path))
+        if url.path.startswith("/"):
+            if root_url is None or not _is_repo_rooted(url.path):
+                return target
+            resolved = posixpath.normpath(posixpath.join(root_url, url.path.lstrip("/")))
+        else:
+            if not directory:
+                return target
+            # A path on another share, such as \\server\share\chart.png on Windows, is not relative.
+            if file_paths.elsewhere(file_paths.file_path(url.path), source_path):
+                return target
+            resolved = posixpath.normpath(posixpath.join(directory, url.path))
         result = urlunsplit(("", "", resolved, url.query, url.fragment))
         if result != target:
             stats["paths resolved"] += 1
@@ -271,7 +320,11 @@ def escape_bit_ranges(text: str, source_path: str | None, stats: Counter[str]) -
 
 
 def warn_broken_images(
-    document: MarkdownDocument, source_path: str | None, stats: Counter[str]
+    document: MarkdownDocument,
+    source_path: str | None,
+    stats: Counter[str],
+    *,
+    repo_root: Path | _Unset | None = _UNSET,
 ) -> None:
     """Warn, once each, about the images whose local file is missing, and those whose data URI
     holds no data, which render blank, such as the data:image/x-emf;base64... that MarkItDown
@@ -282,6 +335,7 @@ def warn_broken_images(
     folder.
     """
     source_dir = Path(source_path).parent if source_path else Path()
+    resolved_root = _resolve_repo_root(source_path, repo_root)
     warned_files: set[str] = set()
     warned_placeholders: set[str] = set()
 
@@ -292,7 +346,10 @@ def warn_broken_images(
         if url.scheme or url.netloc or not url.path:
             return
         path = unquote(url.path)
-        resolved = os.path.normpath(source_dir / file_paths.file_path(url.path))
+        if url.path.startswith("/") and resolved_root is not None and _is_repo_rooted(url.path):
+            resolved = os.path.normpath(resolved_root / file_paths.file_path(url.path.lstrip("/")))
+        else:
+            resolved = os.path.normpath(source_dir / file_paths.file_path(url.path))
         # The embedder reports an image on another share, which is not looked at.
         if file_paths.elsewhere(resolved, source_path):
             return
@@ -412,7 +469,11 @@ def warn_undefined_references(text: str, source_path: str | None, stats: Counter
 
 
 def warn_crossfile_md_links(
-    document: MarkdownDocument, source_path: str | None, stats: Counter[str]
+    document: MarkdownDocument,
+    source_path: str | None,
+    stats: Counter[str],
+    *,
+    repo_root: Path | _Unset | None = _UNSET,
 ) -> None:
     """Warn, once for each target, about the links to .md files, which only rendering a folder
     turns into heading links: a link to a missing file is broken, and one to an existing file
@@ -422,13 +483,17 @@ def warn_crossfile_md_links(
         return
 
     source_dir = Path(source_path).parent
+    resolved_root = _resolve_repo_root(source_path, repo_root)
     warned: set[str] = set()
 
     def _check(target: str, image: bool) -> str:
         url = urlsplit(target)
         if image or url.scheme or url.netloc or not url.path.lower().endswith(".md"):
             return target
-        linked = source_dir / file_paths.file_path(url.path)
+        if url.path.startswith("/") and resolved_root is not None and _is_repo_rooted(url.path):
+            linked = resolved_root / file_paths.file_path(url.path.lstrip("/"))
+        else:
+            linked = source_dir / file_paths.file_path(url.path)
         if file_paths.elsewhere(str(linked), source_path):
             return target
         if target in warned:
@@ -491,6 +556,7 @@ def _prepare_document(
     *,
     single_file: bool = False,
     embed: Callable[[MarkdownDocument], None] | None = None,
+    repo_root: Path | _Unset | None = _UNSET,
 ) -> MarkdownDocument:
     """Run text cleanup and target transforms with one parse per source file.
 
@@ -503,10 +569,17 @@ def _prepare_document(
     for transform in TEXT_TRANSFORMS:
         text = transform(text, source_path, stats[transform.__name__])
     document = MarkdownDocument(text, source=source_path)
+    resolved_root = _resolve_repo_root(source_path, repo_root)
     if single_file:
-        warn_crossfile_md_links(document, source_path, stats["warn_crossfile_md_links"])
-    for target_transform in TARGET_TRANSFORMS:
-        target_transform(document, source_path, stats[target_transform.__name__])
+        warn_crossfile_md_links(
+            document, source_path, stats["warn_crossfile_md_links"], repo_root=resolved_root
+        )
+    remove_html_comments(document, source_path, stats["remove_html_comments"])
+    warn_broken_images(document, source_path, stats["warn_broken_images"], repo_root=resolved_root)
+    resolve_relative_paths(
+        document, source_path, stats["resolve_relative_paths"], repo_root=resolved_root
+    )
+    warn_missing_anchors(document, source_path, stats["warn_missing_anchors"])
     if embed is not None:
         embed(document)
     return document
@@ -642,12 +715,16 @@ def collect_directory(
 
         return sorted(entries)
 
+    repo_root = _git_root_for_dir(root)
+
     def _read_md(file_path: Path) -> _CollectedMarkdown:
         """Read a Markdown file and run all transforms."""
         active().status(f"preparing {shown(file_path)}")
         active().detail(f"reading {shown(file_path)}")
         content = file_path.read_text(encoding="utf-8-sig")
-        document = _prepare_document(content, source_path=str(file_path), stats=stats, embed=embed)
+        document = _prepare_document(
+            content, source_path=str(file_path), stats=stats, embed=embed, repo_root=repo_root
+        )
         # Windows names a file in any case, so links find it whatever case they spell.
         return _CollectedMarkdown(os.path.normcase(os.path.normpath(file_path)), document)
 
