@@ -101,6 +101,9 @@ as GitHub shows it:
   among repeated headings. A link can also lead to an HTML anchor, such as
   `<a id="ref-spec"></a>`, or another element's ID; a link to a heading or
   anchor that does not exist is reported.
+- In a Git repository, link and image paths that start with `/` are read from
+  the repository's root, as GitHub and Azure DevOps Wiki read them. Outside Git,
+  such paths are left as written and a missing image is reported.
 - Each file's link references, footnotes and lists are its own: a label used in
   two files keeps each file's definition, and a list that ends one file does not
   continue into the next.
