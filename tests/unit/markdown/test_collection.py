@@ -14,6 +14,7 @@ import pytest
 from md_doc_converter.markdown import preprocess
 from md_doc_converter.markdown.document import MarkdownError
 from md_doc_converter.markdown.headings import collect_headings
+from tests.support import documents
 
 
 def write_tree(root: Path, files: dict[str, str]) -> None:
@@ -256,3 +257,40 @@ def test_a_list_that_ends_a_page_does_not_run_on_into_the_next(tmp_path: Path) -
         block["c"] for block in blocks if isinstance(block, dict) and block["t"] == "BulletList"
     ]
     assert [len(items) if isinstance(items, list) else None for items in lists] == [2, 1]
+
+
+@pytest.mark.parametrize("in_git", [True, False], ids=["in-a-repository", "outside-git"])
+def test_leading_slash_image_and_link_read_from_repo_root_only_in_git(
+    tmp_path: Path,
+    in_git: bool,
+    pandoc: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    project = tmp_path / "project"
+    write_tree(
+        project,
+        {
+            "Team/Design.md": "# Design\n\nDetails.\n",
+            "docs/nested/page.md": (
+                "# Nested\n\n![Chart](/.attachments/chart.png)\n\nSee [Design](/Team/Design.md).\n"
+            ),
+        },
+    )
+    attachments = project / ".attachments"
+    attachments.mkdir()
+    (attachments / "chart.png").write_bytes(b"chart")
+    if in_git:
+        subprocess.run(["git", "init", "--quiet", str(project)], check=True)
+
+    prepared = preprocess.prepare_markdown(project)
+    stderr = capsys.readouterr().err
+    output = documents.markdown(pandoc, prepared.document)
+
+    if in_git:
+        assert stderr == ""
+        assert list(prepared.images.values()) == ["Y2hhcnQ="]
+        assert "[Design](#design)" in output
+    else:
+        assert "missing image '/.attachments/chart.png'" in stderr
+        assert prepared.images == {}
+        assert "[Design](/Team/Design.md)" in output
